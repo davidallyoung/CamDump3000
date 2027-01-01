@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.89"
 license = "0BSD"
 
+# Keep full-file hashing fast in development and tests while debugging the app.
+[profile.dev.package.sha2]
+opt-level = 2
+
 [dependencies]
 anyhow = "1"
 chrono = "0.4"
