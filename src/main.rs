@@ -1,0 +1,479 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use anyhow::{Context, Result};
+use camdump3000::{
+    Destination, Progress, default_folder, import,
+    volumes::{Volume, mounted},
+};
+use eframe::egui::{self, Color32, RichText};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+const TEAL: Color32 = Color32::from_rgb(12, 104, 103);
+const INK: Color32 = Color32::from_rgb(28, 45, 54);
+const MUTED: Color32 = Color32::from_rgb(78, 99, 108);
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([566., 468.])
+            .with_min_inner_size([506., 420.]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "CamDump3000",
+        options,
+        Box::new(|cc| {
+            cc.egui_ctx.set_visuals(egui::Visuals::light());
+            cc.egui_ctx.style_mut(|style| {
+                style.spacing.item_spacing = egui::vec2(10., 9.);
+                style.spacing.button_padding = egui::vec2(12., 7.);
+                style.visuals.selection.bg_fill = TEAL;
+                style.visuals.panel_fill = Color32::WHITE;
+                style.visuals.extreme_bg_color = Color32::from_rgb(230, 238, 238);
+                style.visuals.widgets.inactive.fg_stroke.color = INK;
+                style.visuals.widgets.noninteractive.fg_stroke.color = INK;
+                style.visuals.widgets.noninteractive.bg_stroke.color =
+                    Color32::from_rgb(208, 221, 223);
+                style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(228, 237, 238);
+            });
+            // Poll independently of painting so minimized windows still import.
+            let state = Arc::new(Mutex::new(App::new()));
+            let monitor = state.clone();
+            let ctx = cc.egui_ctx.clone();
+            thread::spawn(move || {
+                loop {
+                    thread::sleep(Duration::from_secs(2));
+                    let now = mounted();
+                    monitor.lock().unwrap().poll(now);
+                    ctx.request_repaint();
+                }
+            });
+            Ok(Box::new(Window(state)))
+        }),
+    )
+}
+
+#[derive(Serialize, Deserialize)]
+struct Settings {
+    cameras: BTreeMap<String, String>,
+    destination: Option<Destination>,
+    automatic: bool,
+    workers: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            cameras: BTreeMap::new(),
+            destination: None,
+            automatic: false,
+            workers: 3,
+        }
+    }
+}
+
+impl Settings {
+    fn file() -> Result<PathBuf> {
+        Ok(dirs::config_dir()
+            .context("No settings folder")?
+            .join("CamDump3000/settings.json"))
+    }
+
+    fn load() -> Result<Self> {
+        let path = Self::file()?;
+        if !path.try_exists()? {
+            return Ok(Self::default());
+        }
+        Ok(serde_json::from_slice(&fs::read(path)?)?)
+    }
+
+    fn save(&self) -> Result<()> {
+        let path = Self::file()?;
+        let parent = path.parent().unwrap();
+        fs::create_dir_all(parent)?;
+        let temp = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(&temp, self)?;
+        temp.persist(path)?;
+        Ok(())
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.destination
+            .as_ref()
+            .map(|d| d.path.clone())
+            .unwrap_or_else(default_folder)
+    }
+}
+
+struct Window(Arc<Mutex<App>>);
+
+#[derive(Default)]
+struct App {
+    settings: Settings,
+    connected: Vec<Volume>,
+    pending: Vec<Volume>,
+    job: Option<JoinHandle<Result<()>>>,
+    progress: Arc<Mutex<Progress>>,
+    moving: bool,
+    completed: bool,
+    message: String,
+}
+
+impl App {
+    fn new() -> Self {
+        // The first scan establishes a baseline and never starts a move.
+        let mut app = Self::default();
+        match Settings::load() {
+            Ok(settings) => app.settings = settings,
+            Err(e) => app.message = format!("Settings unavailable. Automatic moves are off. {e}"),
+        }
+        match mounted() {
+            Ok(now) => app.connected = now,
+            Err(e) => app.scan_failed(e),
+        }
+        app
+    }
+
+    fn scan_failed(&mut self, error: anyhow::Error) {
+        self.settings.automatic = false;
+        self.pending.clear();
+        self.message = format!("Camera scan failed. Automatic moves are off. {error}");
+    }
+
+    fn selected(&self) -> Vec<Volume> {
+        self.connected
+            .iter()
+            .filter(|v| self.settings.cameras.contains_key(&v.id))
+            .cloned()
+            .collect()
+    }
+
+    fn start(&mut self, cameras: Vec<Volume>, moving: bool) {
+        self.message.clear();
+        self.moving = moving;
+        self.completed = false;
+        self.progress = Arc::default();
+        let progress = self.progress.clone();
+        let destination = self.settings.destination.clone();
+        let workers = self.settings.workers;
+        self.job = Some(thread::spawn(move || {
+            import(&cameras, destination, moving, workers, &progress)
+        }));
+    }
+
+    fn finish_job(&mut self) {
+        if self.job.as_ref().is_some_and(|job| job.is_finished()) {
+            let outcome = self
+                .job
+                .take()
+                .unwrap()
+                .join()
+                .unwrap_or_else(|_| anyhow::bail!("Import interrupted"));
+            self.completed = true;
+            if let Err(error) = outcome {
+                self.message = format!("{error:#}");
+            }
+        }
+    }
+
+    fn poll(&mut self, scan: Result<Vec<Volume>>) {
+        self.finish_job();
+        let now = match scan {
+            Ok(now) => now,
+            Err(e) => return self.scan_failed(e),
+        };
+        if self.settings.automatic {
+            self.pending.retain(|v| now.contains(v));
+            for camera in &now {
+                if self.settings.cameras.contains_key(&camera.id)
+                    && !self.connected.iter().any(|old| old.id == camera.id)
+                {
+                    self.pending.push(camera.clone());
+                }
+            }
+        }
+        self.connected = now;
+        if self.settings.automatic && self.job.is_none() && !self.pending.is_empty() {
+            let cameras = std::mem::take(&mut self.pending);
+            self.start(cameras, true);
+        }
+    }
+
+    fn confirm(&self, automatic: bool) -> bool {
+        let title = if automatic {
+            "Enable automatic moves on future connections?"
+        } else {
+            "Move videos now?"
+        };
+        rfd::MessageDialog::new().set_title(title)
+            .set_description(format!("All MP4 videos on the selected camera volumes will move to {}. Originals, including duplicates, are deleted only after verification.", self.settings.folder().display()))
+            .set_level(rfd::MessageLevel::Warning)
+            .set_buttons(rfd::MessageButtons::OkCancel).show() == rfd::MessageDialogResult::Ok
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        ui.strong("Camera volumes");
+        let mut choices = self.settings.cameras.clone();
+        for v in &self.connected {
+            choices.insert(v.id.clone(), v.name.clone());
+        }
+        if choices.is_empty() {
+            ui.colored_label(MUTED, "Connect a camera or SD card in USB storage mode.");
+        }
+        for (id, name) in choices {
+            let online = self.connected.iter().any(|v| v.id == id);
+            let mut selected = self.settings.cameras.contains_key(&id);
+            let label = if online {
+                name.clone()
+            } else {
+                format!("{name}  (offline)")
+            };
+            if ui
+                .checkbox(&mut selected, label)
+                .on_hover_text(&id)
+                .changed()
+            {
+                if selected
+                    && self
+                        .settings
+                        .destination
+                        .as_ref()
+                        .is_some_and(|d| d.id == id)
+                {
+                    self.message =
+                        "Choose a different destination before selecting this camera.".into();
+                    continue;
+                }
+                if selected {
+                    self.settings.cameras.insert(id, name);
+                } else {
+                    self.settings.cameras.remove(&id);
+                }
+                changed = true;
+            }
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.strong("Destination");
+            if ui.button("Choose folder…").clicked()
+                && let Some(path) = rfd::FileDialog::new().pick_folder()
+            {
+                match Destination::new(path) {
+                    Ok(d) if self.settings.cameras.contains_key(&d.id) => {
+                        self.message = "Choose a folder outside the camera.".into()
+                    }
+                    Ok(d) => {
+                        self.settings.destination = Some(d);
+                        changed = true;
+                    }
+                    Err(e) => self.message = e.to_string(),
+                }
+            }
+            if self.settings.destination.is_some() && ui.button("Use default").clicked() {
+                self.settings.destination = None;
+                changed = true;
+            }
+        });
+        ui.monospace(self.settings.folder().display().to_string());
+        ui.separator();
+        if changed {
+            self.settings.automatic = false;
+        }
+        ui.horizontal(|ui| {
+            let configured = !self.settings.cameras.is_empty();
+            if ui
+                .add_enabled(
+                    configured,
+                    egui::Checkbox::new(&mut self.settings.automatic, "Automatic moves"),
+                )
+                .changed()
+            {
+                self.settings.automatic = self.settings.automatic && self.confirm(true);
+                changed = true;
+            }
+            ui.separator();
+            ui.label("Parallel transfers");
+            changed |= ui
+                .add(egui::DragValue::new(&mut self.settings.workers).range(1..=8))
+                .changed();
+        });
+        if changed {
+            if !self.settings.automatic {
+                self.pending.clear();
+            }
+            if let Err(error) = self.settings.save() {
+                self.settings.automatic = false;
+                self.pending.clear();
+                self.message = format!("Unable to save settings. {error}");
+            }
+        }
+        if self.settings.automatic {
+            ui.colored_label(
+                MUTED,
+                "Watching for connections. Keep this window open or minimized.",
+            );
+        } else {
+            ui.colored_label(
+                MUTED,
+                "Automatic moves are off. Copy keeps originals on the camera.",
+            );
+        }
+        let selected = self.selected();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !selected.is_empty() && !self.settings.automatic,
+                    egui::Button::new(RichText::new("Copy now").color(Color32::WHITE)).fill(TEAL),
+                )
+                .clicked()
+            {
+                self.start(selected.clone(), false);
+            }
+            if ui
+                .add_enabled(!selected.is_empty(), egui::Button::new("Move now…"))
+                .clicked()
+                && self.confirm(false)
+            {
+                self.start(selected, true);
+            }
+        });
+    }
+
+    fn status(&self, ui: &mut egui::Ui) {
+        let state = self.progress.lock().unwrap();
+        let done = state.imported + state.duplicates;
+        let busy = self.job.is_some();
+        let title = if busy && state.active.is_empty() {
+            "Scanning camera…"
+        } else if busy && self.moving {
+            "Moving videos"
+        } else if busy {
+            "Copying videos"
+        } else if !state.errors.is_empty() || !self.message.is_empty() {
+            "Needs attention"
+        } else if done > 0 {
+            "Import complete"
+        } else if self.completed {
+            "No MP4 videos found"
+        } else if self.settings.cameras.is_empty() {
+            "Select a camera to import videos"
+        } else if self.settings.automatic {
+            "Watching for cameras"
+        } else {
+            "Ready to import"
+        };
+        ui.label(RichText::new(title).size(20.).color(INK));
+        ui.add_space(3.);
+        ui.columns(5, |cols| {
+            let counts = [
+                ("Found", state.found),
+                (
+                    if self.moving { "Moving" } else { "Copying" },
+                    state.active.len(),
+                ),
+                (if self.moving { "Moved" } else { "Copied" }, state.imported),
+                ("Duplicates", state.duplicates),
+                ("Errors", state.errors.len()),
+            ];
+            for (col, (label, n)) in cols.iter_mut().zip(counts) {
+                let color = if label == "Errors" && n > 0 {
+                    Color32::DARK_RED
+                } else if label == "Moving" || label == "Copying" {
+                    TEAL
+                } else {
+                    INK
+                };
+                col.label(RichText::new(n.to_string()).color(color).size(25.));
+                col.colored_label(MUTED, label);
+            }
+        });
+        ui.add(
+            egui::ProgressBar::new(done as f32 / state.found.max(1) as f32)
+                .fill(Color32::from_rgb(20, 130, 116))
+                .desired_height(7.),
+        );
+        for path in &state.active {
+            ui.monospace(path.file_name().unwrap().to_string_lossy());
+        }
+        for error in state
+            .errors
+            .iter()
+            .chain([&self.message])
+            .filter(|s| !s.is_empty())
+        {
+            ui.colored_label(Color32::from_rgb(172, 46, 30), error);
+        }
+    }
+}
+
+impl eframe::App for Window {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let mut app = self.0.lock().unwrap();
+        app.finish_job();
+        let busy = app.job.is_some();
+        if busy && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            app.message = "Wait for verification to finish before closing.".into();
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(22))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    app.status(ui);
+                    ui.add_space(5.);
+                    ui.separator();
+                    ui.add_enabled_ui(!busy, |ui| app.controls(ui));
+                });
+            });
+        if app.job.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+    }
+}
+
+#[test]
+fn only_new_selected_volumes_queue_moves() {
+    let mut app = App::default();
+    let camera = Volume {
+        name: "Card".into(),
+        root: "fixture".into(),
+        id: "1".into(),
+    };
+    app.settings
+        .cameras
+        .insert(camera.id.clone(), camera.name.clone());
+    app.poll(Ok(vec![camera.clone()]));
+    assert!(app.job.is_none());
+    app.settings.automatic = true;
+    let mut renamed = camera.clone();
+    renamed.name = "Renamed".into();
+    app.poll(Ok(vec![renamed]));
+    assert!(app.job.is_none());
+    app.poll(Ok(vec![]));
+    // Model a busy worker so a new connection queues instead of starting a transfer.
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.job = Some(thread::spawn(move || {
+        rx.recv()?;
+        Ok(())
+    }));
+    app.poll(Ok(vec![Volume {
+        id: "unknown".into(),
+        ..camera.clone()
+    }]));
+    assert!(app.pending.is_empty());
+    app.poll(Ok(vec![camera.clone()]));
+    assert_eq!(app.pending, vec![camera]);
+    app.poll(Err(anyhow::anyhow!("no permission")));
+    assert!(app.pending.is_empty() && !app.settings.automatic);
+    tx.send(()).unwrap();
+    app.job.take().unwrap().join().unwrap().unwrap();
+}

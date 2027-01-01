@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>local.camdump3000.app</string>
+    <key>CFBundleName</key><string>CamDump3000</string>
+    <key>CFBundleDisplayName</key><string>CamDump3000</string>
+    <key>CFBundleExecutable</key><string>CamDump3000</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>CamDump3000 needs access to import MP4 videos from your selected camera and save verified copies.</string>
+</dict>
+</plist>

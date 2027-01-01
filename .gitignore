@@ -1,0 +1,7 @@
+.build/
+target/
+CamDump3000.app/
+.DS_Store
+CamDump3000.exe
+/worktrees/
+/builds/
