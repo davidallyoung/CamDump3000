@@ -53,7 +53,7 @@ pub fn scan(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Destination {
     pub path: PathBuf,
     pub id: String,
@@ -82,6 +82,22 @@ pub fn default_folder() -> PathBuf {
         .or_else(|| dirs::home_dir().map(|h| h.join("Movies")))
         .expect("No home directory")
         .join("CamDump3000")
+}
+
+/// Query only the selected drive. A missing custom mount must never fall back
+/// to the startup disk. The default folder may not exist until the first import.
+pub fn available_space(destination: Option<&Destination>) -> Option<u64> {
+    if let Some(folder) = destination {
+        folder.check().ok()?;
+        return volumes::free_bytes(&folder.path);
+    }
+    let default = default_folder();
+    for path in default.ancestors() {
+        if path.try_exists().ok()? {
+            return volumes::free_bytes(path);
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -268,5 +284,19 @@ fn parallel_progress_and_volume_guards() -> Result<()> {
     };
     assert!(missing.check().is_err());
     assert!(!missing.path.exists());
+    Ok(())
+}
+
+#[test]
+fn free_space_requires_the_selected_volume_and_folder() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut destination = Destination::new(dir.path().to_owned())?;
+    assert!(available_space(Some(&destination)).is_some());
+    destination.id.push_str("-replaced");
+    assert_eq!(available_space(Some(&destination)), None);
+    destination.id = volume_id(dir.path())?;
+    destination.path.push("missing");
+    assert_eq!(available_space(Some(&destination)), None);
+    assert!(!destination.path.exists());
     Ok(())
 }

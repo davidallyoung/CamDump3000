@@ -16,6 +16,10 @@ pub fn mounted() -> Result<Vec<Volume>> {
     Ok(volumes)
 }
 
+pub(crate) fn free_bytes(folder: &Path) -> Option<u64> {
+    platform::free_bytes(folder)
+}
+
 pub fn volume_id(path: &Path) -> Result<String> {
     Ok(platform::identity(path)?.0)
 }
@@ -35,6 +39,19 @@ mod platform {
     use super::*;
     use anyhow::ensure;
     use std::{ffi::CString, fs, io, os::unix::ffi::OsStrExt, os::unix::fs::MetadataExt};
+
+    pub(super) fn free_bytes(folder: &Path) -> Option<u64> {
+        let path = CString::new(folder.as_os_str().as_bytes()).ok()?;
+        let mut stats = std::mem::MaybeUninit::uninit();
+        // SAFETY: the path is NUL-terminated and statfs initializes stats on success.
+        let stats = unsafe {
+            if libc::statfs(path.as_ptr(), stats.as_mut_ptr()) != 0 {
+                return None;
+            }
+            stats.assume_init()
+        };
+        stats.f_bavail.checked_mul(u64::from(stats.f_bsize))
+    }
 
     // getattrlist returns a length followed by requested attributes in bit order.
     #[repr(C)]
@@ -115,7 +132,7 @@ mod platform {
     use std::{env, io, os::windows::ffi::OsStrExt, ptr::null_mut};
     use windows_sys::Win32::{
         Storage::FileSystem::{
-            GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+            GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
             GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
         },
         System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE},
@@ -123,6 +140,16 @@ mod platform {
 
     fn wide(path: &Path) -> Vec<u16> {
         path.as_os_str().encode_wide().chain([0]).collect()
+    }
+
+    pub(super) fn free_bytes(folder: &Path) -> Option<u64> {
+        let path = wide(folder);
+        let mut available = 0;
+        // SAFETY: the path and caller-available output are valid for this call.
+        // The other two outputs are optional.
+        let ok =
+            unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, null_mut(), null_mut()) };
+        (ok != 0).then_some(available)
     }
 
     fn text(buffer: &[u16]) -> String {

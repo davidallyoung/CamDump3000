@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use camdump3000::{
-    Destination, Progress, default_folder, import,
+    Destination, Progress, available_space, default_folder, import,
     meter::Stats,
     usb::{Speed, link_speed},
     volumes::{Volume, mounted},
@@ -30,7 +30,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "CamDump3000 1.2",
+        "CamDump3000 1.3",
         options,
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::light());
@@ -69,6 +69,18 @@ fn main() -> eframe::Result {
                     let now = mounted();
                     monitor.lock().unwrap().poll(now);
                     ctx.request_repaint();
+                }
+            });
+            // A slow destination must not block painting or camera detection.
+            let monitor = state.clone();
+            let ctx = cc.egui_ctx.clone();
+            thread::spawn(move || {
+                loop {
+                    let destination = monitor.lock().unwrap().settings.destination.clone();
+                    let bytes = available_space(destination.as_ref());
+                    monitor.lock().unwrap().update_space(&destination, bytes);
+                    ctx.request_repaint();
+                    thread::sleep(Duration::from_secs(2));
                 }
             });
             Ok(Box::new(Window(state)))
@@ -135,6 +147,7 @@ struct App {
     settings: Settings,
     connected: Vec<Volume>,
     links: BTreeMap<String, Option<Speed>>,
+    space: Space,
     pending: Vec<Volume>,
     job: Option<JoinHandle<Result<()>>>,
     progress: Arc<Mutex<Progress>>,
@@ -143,7 +156,22 @@ struct App {
     message: String,
 }
 
+#[derive(Default, PartialEq, Eq, Debug)]
+enum Space {
+    #[default]
+    Checking,
+    Available(u64),
+    Unavailable,
+}
+
 impl App {
+    fn update_space(&mut self, checked: &Option<Destination>, bytes: Option<u64>) {
+        // The user may have switched drives while the background query ran.
+        if &self.settings.destination == checked {
+            self.space = bytes.map_or(Space::Unavailable, Space::Available);
+        }
+    }
+
     fn new() -> Self {
         // The first scan establishes a baseline and never starts a move.
         let mut app = Self::default();
@@ -286,13 +314,12 @@ impl App {
                 changed = true;
             }
         }
-        if busy {
-            ui.disable();
-        }
         ui.separator();
         ui.horizontal(|ui| {
             ui.strong("Destination");
-            if ui.button("Choose folder…").clicked()
+            if ui
+                .add_enabled(!busy, egui::Button::new("Choose folder…"))
+                .clicked()
                 && let Some(path) = rfd::FileDialog::new().pick_folder()
             {
                 match Destination::new(path) {
@@ -301,17 +328,38 @@ impl App {
                     }
                     Ok(d) => {
                         self.settings.destination = Some(d);
+                        self.space = Space::Checking;
                         changed = true;
                     }
                     Err(e) => self.message = e.to_string(),
                 }
             }
-            if self.settings.destination.is_some() && ui.button("Use default").clicked() {
+            if self.settings.destination.is_some()
+                && ui
+                    .add_enabled(!busy, egui::Button::new("Use default"))
+                    .clicked()
+            {
                 self.settings.destination = None;
+                self.space = Space::Checking;
                 changed = true;
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                match self.space {
+                    Space::Available(bytes) => {
+                        ui.colored_label(TEAL, format!("{} free", data_size(bytes)))
+                    }
+                    Space::Checking => ui.colored_label(MUTED, "Checking space…"),
+                    Space::Unavailable => ui.colored_label(MUTED, "Space unavailable"),
+                }
+                .on_hover_text(
+                    "Space available on the destination drive, refreshed every two seconds.",
+                );
+            });
         });
         ui.monospace(self.settings.folder().display().to_string());
+        if busy {
+            ui.disable();
+        }
         ui.separator();
         if changed {
             self.settings.automatic = false;
@@ -613,4 +661,21 @@ fn only_new_selected_volumes_queue_moves() {
     assert!(app.pending.is_empty() && !app.settings.automatic);
     tx.send(()).unwrap();
     app.job.take().unwrap().join().unwrap().unwrap();
+}
+
+#[test]
+fn free_space_updates_follow_the_current_destination() {
+    let mut app = App::default();
+    let other = Some(Destination {
+        path: "other".into(),
+        id: "external".into(),
+    });
+    app.update_space(&None, Some(805_120_000_000));
+    app.update_space(&other, Some(1));
+    assert_eq!(app.space, Space::Available(805_120_000_000));
+    assert_eq!(data_size(805_120_000_000), "805.12 GB");
+    app.update_space(&None, Some(0));
+    assert_eq!(app.space, Space::Available(0));
+    app.update_space(&None, None);
+    assert_eq!(app.space, Space::Unavailable);
 }
