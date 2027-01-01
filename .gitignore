@@ -1,7 +1,20 @@
 .build/
 target/
-CamDump3000.app/
+*.app/
 .DS_Store
-CamDump3000.exe
+*.[eE][xX][eE]
 /worktrees/
 /builds/
+/artifacts/
+
+# Imported media, local state and credentials
+*.[mM][pP]4
+.camdump3000.json
+.camdump3000.lock
+settings.json
+.env
+.env.*
+!.env.example
+*.p12
+*.pfx
+*.key

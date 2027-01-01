@@ -1,5 +1,8 @@
-use anyhow::Result;
-use std::path::{Path, PathBuf};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Volume {
@@ -8,12 +11,91 @@ pub struct Volume {
     pub root: PathBuf,
 }
 
-/// Enumerate candidates only. A DCIM directory or a familiar name is never
-/// enough to authorize an automatic import.
+pub(crate) fn check_unique(cameras: &[Volume]) -> Result<()> {
+    let mut ids = HashSet::new();
+    ensure!(
+        cameras.iter().all(|v| ids.insert(&v.id)),
+        "Two camera drives share a volume ID. Connect only one at a time."
+    );
+    Ok(())
+}
+
+/// Keep every observed mount point, even when its identity or DCIM folder
+/// cannot be read. Recovering access is not evidence of a new connection.
+#[derive(Default)]
+pub struct Snapshot {
+    roots: Vec<PathBuf>,
+    cameras: Vec<Volume>,
+}
+
+impl Snapshot {
+    pub fn new(roots: Vec<PathBuf>, mut cameras: Vec<Volume>) -> Result<Self> {
+        check_unique(&cameras)?;
+        cameras.sort_by(|a, b| a.root.cmp(&b.root));
+        Ok(Self { roots, cameras })
+    }
+
+    pub fn cameras(&self) -> &[Volume] {
+        &self.cameras
+    }
+
+    pub fn saw(&self, camera: &Volume) -> bool {
+        self.roots.contains(&camera.root) || self.cameras.iter().any(|v| v.id == camera.id)
+    }
+
+    pub(crate) fn require(&self, camera: &Volume) -> Result<()> {
+        ensure!(
+            self.cameras
+                .iter()
+                .any(|v| v.id == camera.id && v.root == camera.root),
+            "Selected camera is unavailable or changed. Check the drive and retry."
+        );
+        Ok(())
+    }
+}
+
+pub fn discover() -> Result<Snapshot> {
+    platform::candidates()
+}
+
 pub fn mounted() -> Result<Vec<Volume>> {
-    let mut volumes = platform::candidates()?;
-    volumes.sort_by(|a, b| a.root.cmp(&b.root));
-    Ok(volumes)
+    Ok(discover()?.cameras)
+}
+
+fn has_dcim(root: &Path) -> Result<bool> {
+    #[cfg(windows)]
+    use windows_sys::Win32::Foundation::{ERROR_NO_MEDIA_IN_DRIVE, ERROR_NOT_READY};
+
+    match root.join("DCIM").metadata() {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        #[cfg(windows)]
+        Err(e)
+            if matches!(
+                e.raw_os_error().map(|n| n as u32),
+                Some(ERROR_NOT_READY | ERROR_NO_MEDIA_IN_DRIVE)
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e).with_context(|| format!("Cannot inspect {}", root.display())),
+    }
+}
+
+#[test]
+fn missing_camera_folder_is_distinct_from_a_failed_probe() -> Result<()> {
+    let card = tempfile::tempdir()?;
+    assert!(!has_dcim(card.path())?);
+    let dcim = card.path().join("DCIM");
+    std::fs::create_dir(&dcim)?;
+    assert!(has_dcim(card.path())?);
+    #[cfg(unix)]
+    {
+        std::fs::remove_dir(&dcim)?;
+        std::os::unix::fs::symlink(&dcim, &dcim)?;
+        assert!(has_dcim(card.path()).is_err());
+    }
+    Ok(())
 }
 
 pub(crate) fn free_bytes(folder: &Path) -> Option<u64> {
@@ -37,7 +119,6 @@ fn volume_id_is_stable_across_paths_and_rejects_missing_paths() -> Result<()> {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
-    use anyhow::ensure;
     use std::{ffi::CString, fs, io, os::unix::ffi::OsStrExt, os::unix::fs::MetadataExt};
 
     pub(super) fn free_bytes(folder: &Path) -> Option<u64> {
@@ -97,32 +178,34 @@ mod platform {
         ))
     }
 
-    pub(super) fn candidates() -> Result<Vec<Volume>> {
+    pub(super) fn candidates() -> Result<Snapshot> {
         let base = Path::new("/Volumes");
         let host = fs::metadata(base)?.dev();
         let mut volumes = Vec::new();
-        for entry in fs::read_dir(base)?.flatten() {
+        let mut roots = Vec::new();
+        for entry in fs::read_dir(base)? {
+            let entry = entry?;
             let root = entry.path();
+            roots.push(root.clone());
             // Skip the startup volume symlink and stale, unmounted folders.
-            if !entry
-                .metadata()
-                .is_ok_and(|m| m.is_dir() && m.dev() != host)
+            let metadata = entry.metadata()?;
+            if !metadata.is_dir() || metadata.dev() == host {
+                continue;
+            }
+            let info = identity(&root);
+            if matches!(info, Ok((_, flags)) if flags & libc::MNT_LOCAL as u32 == 0)
+                || !has_dcim(&root)?
             {
                 continue;
             }
-            let Ok((id, flags)) = identity(&root) else {
-                continue;
-            };
-            if flags & libc::MNT_LOCAL as u32 == 0 || !root.join("DCIM").is_dir() {
-                continue;
-            }
+            let (id, _) = info.with_context(|| format!("Cannot identify {}", root.display()))?;
             volumes.push(Volume {
                 id,
                 name: entry.file_name().to_string_lossy().into_owned(),
                 root,
             });
         }
-        Ok(volumes)
+        Snapshot::new(roots, volumes)
     }
 }
 
@@ -190,7 +273,7 @@ mod platform {
         Ok((format!("{}-{serial:08X}", text(&guid)), text(&label)))
     }
 
-    pub(super) fn candidates() -> Result<Vec<Volume>> {
+    pub(super) fn candidates() -> Result<Snapshot> {
         let system = env::var("SystemDrive")?;
         // SAFETY: GetLogicalDrives takes no arguments.
         let drives = unsafe { GetLogicalDrives() };
@@ -198,6 +281,7 @@ mod platform {
             return Err(io::Error::last_os_error().into());
         }
         let mut volumes = Vec::new();
+        let mut roots = Vec::new();
         for i in 0..26 {
             if drives & (1 << i) == 0 {
                 continue;
@@ -207,14 +291,14 @@ mod platform {
                 continue;
             }
             let root = PathBuf::from(format!("{drive}\\"));
+            roots.push(root.clone());
             // SAFETY: the drive root ends with a backslash and NUL.
             let kind = unsafe { GetDriveTypeW(wide(&root).as_ptr()) };
-            if !matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE) || !root.join("DCIM").is_dir() {
+            if !matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE) || !has_dcim(&root)? {
                 continue;
             }
-            let Ok((id, label)) = identity(&root) else {
-                continue;
-            };
+            let (id, label) =
+                identity(&root).with_context(|| format!("Cannot identify {drive}"))?;
             let name = if label.is_empty() {
                 drive
             } else {
@@ -222,6 +306,6 @@ mod platform {
             };
             volumes.push(Volume { id, name, root });
         }
-        Ok(volumes)
+        Snapshot::new(roots, volumes)
     }
 }

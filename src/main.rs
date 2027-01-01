@@ -5,7 +5,7 @@ use camdump3000::{
     Destination, Progress, available_space, data_size, default_folder, import,
     meter::Stats,
     usb::{Speed, link_speed},
-    volumes::{Volume, mounted},
+    volumes::{Snapshot, Volume, discover},
 };
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
@@ -55,7 +55,7 @@ fn main() -> eframe::Result {
                 // never participates in camera selection or permission to import.
                 let mut previous = Vec::new();
                 loop {
-                    let cameras = monitor.lock().unwrap().connected.clone();
+                    let cameras = monitor.lock().unwrap().current.cameras().to_vec();
                     if cameras != previous {
                         let links = cameras
                             .iter()
@@ -66,11 +66,16 @@ fn main() -> eframe::Result {
                         ctx.request_repaint();
                     }
                     thread::sleep(Duration::from_secs(2));
-                    let now = mounted();
+                    let watching = monitor.lock().unwrap().settings.automatic;
+                    let now = discover();
                     {
                         let mut app = monitor.lock().unwrap();
                         app.finish_job(&ctx);
-                        app.poll(now);
+                        // A confirmation dialog can outlast this scan. Never
+                        // use a pre-consent result as the new baseline.
+                        if watching == app.settings.automatic {
+                            app.refresh(now);
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -149,7 +154,9 @@ struct Window(Arc<Mutex<App>>);
 #[derive(Default)]
 struct App {
     settings: Settings,
-    connected: Vec<Volume>,
+    current: Snapshot,
+    previous: Option<Snapshot>,
+    scan_error: Option<String>,
     links: BTreeMap<String, Option<Speed>>,
     space: Space,
     pending: Vec<Volume>,
@@ -183,21 +190,37 @@ impl App {
             Ok(settings) => app.settings = settings,
             Err(e) => app.message = format!("Settings unavailable. Automatic moves are off. {e}"),
         }
-        match mounted() {
-            Ok(now) => app.connected = now,
-            Err(e) => app.scan_failed(e),
-        }
+        app.refresh(discover());
         app
     }
 
+    fn refresh(&mut self, scan: Result<Snapshot>) {
+        let was_automatic = self.settings.automatic;
+        self.poll(scan);
+        if was_automatic
+            && !self.settings.automatic
+            && let Err(e) = self.settings.save()
+        {
+            self.message = format!("Could not save automatic moves as off. {e}");
+        }
+    }
+
     fn scan_failed(&mut self, error: anyhow::Error) {
+        if self.moving && self.job.is_some() {
+            self.progress.lock().unwrap().removal_blocked = true;
+        }
+        self.current = Snapshot::default();
+        self.previous = None;
         self.settings.automatic = false;
         self.pending.clear();
-        self.message = format!("Camera scan failed. Automatic moves are off. {error}");
+        self.scan_error = Some(format!(
+            "Camera scan failed. Automatic moves are off. {error}"
+        ));
     }
 
     fn selected(&self) -> Vec<Volume> {
-        self.connected
+        self.current
+            .cameras()
             .iter()
             .filter(|v| self.settings.cameras.contains_key(&v.id))
             .cloned()
@@ -226,6 +249,13 @@ impl App {
                 .join()
                 .unwrap_or_else(|_| anyhow::bail!("Import interrupted"));
             self.completed = true;
+            // A worker may have seen a conflict between two monitor polls.
+            // Disarm before the monitor can start another queued batch.
+            if self.settings.automatic && self.progress.lock().unwrap().removal_blocked {
+                self.refresh(Err(anyhow::anyhow!(
+                    "Check your camera drives before retrying."
+                )));
+            }
             if let Err(error) = outcome {
                 self.message = format!("{error:#}");
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
@@ -235,22 +265,28 @@ impl App {
         }
     }
 
-    fn poll(&mut self, scan: Result<Vec<Volume>>) {
+    fn poll(&mut self, scan: Result<Snapshot>) {
         let now = match scan {
             Ok(now) => now,
             Err(e) => return self.scan_failed(e),
         };
-        if self.settings.automatic {
-            self.pending.retain(|v| now.contains(v));
-            for camera in &now {
+        self.scan_error = None;
+        // The first successful scan is a baseline. After that, require
+        // absence from both prior scans so a single missed poll can't rearm.
+        if self.settings.automatic
+            && let Some(previous) = &self.previous
+        {
+            self.pending.retain(|v| now.cameras().contains(v));
+            for camera in now.cameras() {
                 if self.settings.cameras.contains_key(&camera.id)
-                    && !self.connected.iter().any(|old| old.id == camera.id)
+                    && !self.current.saw(camera)
+                    && !previous.saw(camera)
                 {
                     self.pending.push(camera.clone());
                 }
             }
         }
-        self.connected = now;
+        self.previous = Some(std::mem::replace(&mut self.current, now));
         if self.settings.automatic && self.job.is_none() && !self.pending.is_empty() {
             let cameras = std::mem::take(&mut self.pending);
             self.start(cameras, true);
@@ -273,14 +309,14 @@ impl App {
         let mut changed = false;
         ui.strong("Camera volumes");
         let mut choices = self.settings.cameras.clone();
-        for v in &self.connected {
+        for v in self.current.cameras() {
             choices.insert(v.id.clone(), v.name.clone());
         }
         if choices.is_empty() {
             ui.colored_label(MUTED, "Connect a camera or SD card in USB storage mode.");
         }
         for (id, name) in choices {
-            let online = self.connected.iter().any(|v| v.id == id);
+            let online = self.current.cameras().iter().any(|v| v.id == id);
             let mut selected = self.settings.cameras.contains_key(&id);
             let label = if online {
                 name.clone()
@@ -371,7 +407,7 @@ impl App {
             self.settings.automatic = false;
         }
         ui.horizontal(|ui| {
-            let configured = !self.settings.cameras.is_empty();
+            let configured = self.scan_error.is_none() && !self.settings.cameras.is_empty();
             if ui
                 .add_enabled(
                     configured,
@@ -380,6 +416,10 @@ impl App {
                 .changed()
             {
                 self.settings.automatic = self.settings.automatic && self.confirm(true);
+                if self.settings.automatic {
+                    // A card connected while confirming must count as already present.
+                    self.previous = None;
+                }
                 changed = true;
             }
             ui.separator();
@@ -449,7 +489,8 @@ impl App {
             "Moving videos"
         } else if busy {
             "Copying videos"
-        } else if !state.errors.is_empty() || !self.message.is_empty() {
+        } else if !state.errors.is_empty() || !self.message.is_empty() || self.scan_error.is_some()
+        {
             "Needs attention"
         } else if done > 0 {
             "Import complete"
@@ -513,6 +554,7 @@ impl App {
             .errors
             .iter()
             .chain([&self.message])
+            .chain(self.scan_error.iter())
             .filter(|s| !s.is_empty())
         {
             ui.colored_label(Color32::from_rgb(172, 46, 30), error);
@@ -628,6 +670,11 @@ impl eframe::App for Window {
     }
 }
 
+#[cfg(test)]
+fn snapshot(cameras: Vec<Volume>) -> Result<Snapshot> {
+    Snapshot::new(cameras.iter().map(|v| v.root.clone()).collect(), cameras)
+}
+
 #[test]
 fn only_new_selected_volumes_queue_moves() {
     let mut app = App::default();
@@ -639,26 +686,27 @@ fn only_new_selected_volumes_queue_moves() {
     app.settings
         .cameras
         .insert(camera.id.clone(), camera.name.clone());
-    app.poll(Ok(vec![camera.clone()]));
+    app.poll(snapshot(vec![camera.clone()]));
     assert!(app.job.is_none());
     app.settings.automatic = true;
     let mut renamed = camera.clone();
     renamed.name = "Renamed".into();
-    app.poll(Ok(vec![renamed]));
+    app.poll(snapshot(vec![renamed]));
     assert!(app.job.is_none());
-    app.poll(Ok(vec![]));
+    app.poll(snapshot(vec![]));
     // Model a busy worker so a new connection queues instead of starting a transfer.
     let (tx, rx) = std::sync::mpsc::channel();
     app.job = Some(thread::spawn(move || {
         rx.recv()?;
         Ok(())
     }));
-    app.poll(Ok(vec![Volume {
+    app.poll(snapshot(vec![Volume {
         id: "unknown".into(),
+        root: "other-drive".into(),
         ..camera.clone()
     }]));
     assert!(app.pending.is_empty());
-    app.poll(Ok(vec![camera.clone()]));
+    app.poll(snapshot(vec![camera.clone()]));
     assert_eq!(app.pending, vec![camera]);
     app.poll(Err(anyhow::anyhow!("no permission")));
     assert!(app.pending.is_empty() && !app.settings.automatic);
@@ -681,4 +729,82 @@ fn free_space_updates_follow_the_current_destination() {
     assert_eq!(app.space, Space::Available(0));
     app.update_space(&None, None);
     assert_eq!(app.space, Space::Unavailable);
+}
+
+#[cfg(test)]
+mod connection_safety {
+    use super::*;
+
+    fn card(root: &str) -> Volume {
+        Volume {
+            id: "shared".into(),
+            name: root.into(),
+            root: root.into(),
+        }
+    }
+
+    fn watching() -> App {
+        let mut app = App::default();
+        app.settings.cameras.insert("shared".into(), "Card".into());
+        app.settings.automatic = true;
+        // Keep automatic moves in the queue. No test may launch a real import.
+        app.job = Some(thread::spawn(|| Ok(())));
+        app
+    }
+
+    #[test]
+    fn a_single_missing_scan_cannot_rearm_a_move() {
+        let mut app = watching();
+        app.poll(snapshot(vec![card("a")]));
+        assert!(app.pending.is_empty());
+        app.poll(snapshot(vec![]));
+        app.poll(snapshot(vec![card("a")]));
+        assert!(app.pending.is_empty());
+        app.poll(snapshot(vec![]));
+        app.poll(snapshot(vec![]));
+        app.poll(snapshot(vec![card("a")]));
+        app.poll(snapshot(vec![card("a")]));
+        assert_eq!(app.pending, [card("a")]);
+    }
+
+    #[test]
+    fn an_unreadable_mount_is_not_a_disconnect() {
+        let mut app = watching();
+        for _ in 0..2 {
+            for _ in 0..3 {
+                app.poll(Snapshot::new(vec!["a".into()], vec![]));
+                assert!(app.selected().is_empty());
+            }
+            app.poll(snapshot(vec![card("a")]));
+            assert!(app.pending.is_empty());
+            assert_eq!(app.selected(), [card("a")]);
+        }
+    }
+
+    #[test]
+    fn ambiguous_startup_requires_a_fresh_baseline() {
+        let mut app = watching();
+        app.poll(snapshot(vec![card("a"), card("b")]));
+        assert!(app.scan_error.is_some() && app.previous.is_none());
+        assert!(!app.settings.automatic && app.selected().is_empty());
+        app.poll(snapshot(vec![card("a")]));
+        assert!(app.scan_error.is_none());
+        assert!(app.pending.is_empty() && !app.settings.automatic);
+    }
+
+    #[test]
+    fn ambiguous_ids_disarm_queued_and_manual_imports() {
+        let mut app = watching();
+        app.poll(snapshot(vec![]));
+        app.poll(snapshot(vec![card("a")]));
+        assert_eq!(app.pending, [card("a")]);
+        app.moving = true;
+        app.poll(snapshot(vec![card("a"), card("b")]));
+        assert!(app.selected().is_empty());
+        assert!(app.pending.is_empty());
+        assert!(!app.settings.automatic);
+        app.poll(snapshot(vec![card("b")]));
+        assert!(app.pending.is_empty());
+        assert!(app.progress.lock().unwrap().removal_blocked);
+    }
 }

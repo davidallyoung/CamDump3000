@@ -52,6 +52,8 @@ fn discovery_and_recording_days() -> Result<()> {
     for name in [
         "._clip.mp4",
         ".Trashes/hidden.mp4",
+        "Viewer.APP/Contents/sample.mp4",
+        "Pictures.photoslibrary/originals/video.MP4",
         "notes.mp4.txt",
         "clip.LRF",
     ] {
@@ -170,6 +172,8 @@ fn failed_checks_preserve_camera_files() -> Result<()> {
     #[cfg(windows)]
     assert_eq!(fs::read(&source)?, b"abc"); // Windows denies the write during verification.
 
+    // Windows blocked the earlier write, while Unix let it reach the file.
+    let before = fs::read(&source)?;
     let copy = library.ingest(&source, false, || Ok(()))?;
     let disappeared = library.ingest(&source, true, || {
         fs::remove_file(&copy.file)?;
@@ -177,7 +181,7 @@ fn failed_checks_preserve_camera_files() -> Result<()> {
     });
     assert!(disappeared.is_err());
     assert!(!copy.file.exists());
-    assert_eq!(fs::read(&source)?, b"new recording");
+    assert_eq!(fs::read(&source)?, before);
     Ok(())
 }
 
