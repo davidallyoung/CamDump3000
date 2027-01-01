@@ -35,4 +35,4 @@ When a journey changes, update its test, guide and feature map together. For a r
 
 ## Pull requests
 
-Use [pull-request](.agents/skills/pull-request/SKILL.md) for every new or updated PR, including drafts. Request an independent first-principles review. Lead with the PNG change diagram, followed by a separate architecture PNG when applicable. Include verification, review findings and real screenshots of the changed behavior or output. Use synthetic evidence and check [publication safety](docs/publication.md) before sharing. Keep PR evidence under ignored `artifacts/` until it is attached directly to an authorized PR.
+Use [pull-request](.agents/skills/pull-request/SKILL.md) for every new or updated PR, including drafts. Request an independent first-principles review. Lead with the PNG change diagram, followed by a separate architecture PNG when applicable. Include verification, review findings and real screenshots of the changed behavior or output. Use synthetic evidence and inspect it for private details before sharing. Keep PR evidence under ignored `artifacts/` until it is attached directly to an authorized PR.
