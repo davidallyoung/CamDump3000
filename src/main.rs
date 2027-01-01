@@ -2,7 +2,8 @@
 
 use anyhow::{Context, Result};
 use camdump3000::{
-    Destination, Progress, available_space, data_size, default_folder, import,
+    Destination, ImportOptions, Progress, available_space, data_size, default_folder,
+    import_with_options,
     meter::Stats,
     usb::{Speed, link_speed},
     volumes::{Snapshot, Volume, discover},
@@ -102,6 +103,8 @@ struct Settings {
     cameras: BTreeMap<String, String>,
     destination: Option<Destination>,
     automatic: bool,
+    #[serde(default)]
+    skip_likely: bool,
     workers: usize,
 }
 
@@ -111,6 +114,7 @@ impl Default for Settings {
             cameras: BTreeMap::new(),
             destination: None,
             automatic: false,
+            skip_likely: false,
             workers: 3,
         }
     }
@@ -234,9 +238,13 @@ impl App {
         self.progress = Arc::default();
         let progress = self.progress.clone();
         let destination = self.settings.destination.clone();
-        let workers = self.settings.workers;
+        let options = ImportOptions {
+            moving,
+            workers: self.settings.workers,
+            skip_likely: self.settings.skip_likely,
+        };
         self.job = Some(thread::spawn(move || {
-            import(&cameras, destination, moving, workers, &progress)
+            import_with_options(&cameras, destination, options, &progress)
         }));
     }
 
@@ -299,10 +307,21 @@ impl App {
         } else {
             "Move videos now?"
         };
-        rfd::MessageDialog::new().set_title(title)
-            .set_description(format!("All MP4 videos on the selected camera volumes will move to {}. Originals, including duplicates, are deleted only after verification.", self.settings.folder().display()))
+        let detail = if self.settings.skip_likely {
+            "Likely duplicates will be skipped without full verification and left on the camera. Other originals will be deleted after verification."
+        } else {
+            "Originals, including duplicates, will be deleted after verification."
+        };
+        rfd::MessageDialog::new()
+            .set_title(title)
+            .set_description(format!(
+                "Move MP4 videos from the selected cameras to {}? {detail}",
+                self.settings.folder().display()
+            ))
             .set_level(rfd::MessageLevel::Warning)
-            .set_buttons(rfd::MessageButtons::OkCancel).show() == rfd::MessageDialogResult::Ok
+            .set_buttons(rfd::MessageButtons::OkCancel)
+            .show()
+            == rfd::MessageDialogResult::Ok
     }
 
     fn controls(&mut self, ui: &mut egui::Ui, busy: bool) {
@@ -403,6 +422,10 @@ impl App {
             ui.disable();
         }
         ui.separator();
+        changed |= ui
+            .checkbox(&mut self.settings.skip_likely, "Skip likely duplicates and keep them on the camera")
+            .on_hover_text("Copy and Move compare size, modification time and up to 288 KiB of samples. Skipped clips are unverified. Turn this off to check every byte.")
+            .changed();
         if changed {
             self.settings.automatic = false;
         }
@@ -477,7 +500,10 @@ impl App {
         let stats = state.meter.as_ref().map(|meter| meter.stats());
         let checking;
         let title = if busy && stats.is_none() {
-            if let Some((current, count)) = state.checking_duplicates {
+            if let Some((current, count)) = state.checking_samples {
+                checking = format!("Sampling clips… {current} of {count}");
+                &checking
+            } else if let Some((current, count)) = state.checking_duplicates {
                 checking = format!("Checking for duplicates… {current} of {count}");
                 &checking
             } else {
@@ -492,6 +518,8 @@ impl App {
         } else if !state.errors.is_empty() || !self.message.is_empty() || self.scan_error.is_some()
         {
             "Needs attention"
+        } else if !state.skipped.is_empty() {
+            "Finished with unverified clips"
         } else if done > 0 {
             "Import complete"
         } else if self.completed {
@@ -539,13 +567,46 @@ impl App {
                 col.colored_label(MUTED, label);
             }
         });
+        let fraction = stats.as_ref().map_or_else(
+            || {
+                if !busy && !state.skipped.is_empty() && state.skipped.len() == state.found {
+                    1.
+                } else {
+                    0.
+                }
+            },
+            |s| s.fraction,
+        );
         ui.add(
-            egui::ProgressBar::new(stats.as_ref().map_or(0., |s| s.fraction))
+            egui::ProgressBar::new(fraction)
                 .fill(Color32::from_rgb(20, 130, 116))
                 .desired_height(7.),
         );
         if let Some(s) = &stats {
             show_transfer_stats(ui, s, busy);
+        }
+        if !state.skipped.is_empty() {
+            ui.collapsing(
+                format!(
+                    "{} skipped without verification · Kept on camera",
+                    state.skipped.len()
+                ),
+                |ui| {
+                    for path in &state.skipped {
+                        ui.monospace(path.display().to_string());
+                    }
+                },
+            );
+            ui.label("Turn off skipping and use Copy now before clearing the card.");
+        }
+        if state.sampled_bytes > 0 {
+            ui.colored_label(
+                MUTED,
+                format!(
+                    "{} read from cameras for sampling",
+                    data_size(state.sampled_bytes)
+                ),
+            );
         }
         for path in &state.active {
             ui.monospace(path.file_name().unwrap().to_string_lossy());
@@ -673,6 +734,59 @@ impl eframe::App for Window {
 #[cfg(test)]
 fn snapshot(cameras: Vec<Volume>) -> Result<Snapshot> {
     Snapshot::new(cameras.iter().map(|v| v.root.clone()).collect(), cameras)
+}
+
+#[test]
+fn all_skipped_summary_shows_unverified_files_without_claiming_a_transfer() {
+    let app = App {
+        completed: true,
+        moving: true,
+        progress: Arc::new(Mutex::new(Progress {
+            found: 1,
+            skipped: vec!["clip.mp4".into()],
+            sampled_bytes: 288 * 1024,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let output = egui::Context::default().run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(506., 420.),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.status(ui));
+        },
+    );
+    let labels: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|item| match &item.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        })
+        .collect();
+    assert!(labels.contains(&"Finished with unverified clips"));
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.starts_with("1 skipped without verification"))
+    );
+    assert!(!labels.contains(&"Transferred"));
+}
+
+#[test]
+fn skipping_is_opt_in_for_new_and_existing_settings() -> Result<()> {
+    assert!(!Settings::default().skip_likely);
+    let mut settings: Settings =
+        serde_json::from_str(r#"{"cameras":{},"destination":null,"workers":3,"automatic":true}"#)?;
+    assert!(settings.automatic && !settings.skip_likely);
+    settings.skip_likely = true;
+    assert!(serde_json::from_slice::<Settings>(&serde_json::to_vec(&settings)?)?.skip_likely);
+    Ok(())
 }
 
 #[test]

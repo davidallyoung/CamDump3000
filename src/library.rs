@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File, Metadata},
-    io::{self, ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Component::Normal, Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -28,6 +28,8 @@ pub struct Library {
     folder: PathBuf,
     _lock: File,
     records: Mutex<BTreeMap<String, Record>>,
+    // Hints from before this batch. Concurrent imports still meet in publish().
+    by_size: BTreeMap<u64, Vec<String>>,
     publishers: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
 }
 
@@ -49,7 +51,7 @@ pub fn day(path: &Path) -> Result<String> {
 // Bound memory per worker and hash while reading the camera only once.
 fn stream(
     path: &Path,
-    mut output: impl Write,
+    mut consume: impl FnMut(&[u8]) -> Result<()>,
     mut copied: impl FnMut(u64),
 ) -> Result<(String, Metadata)> {
     let mut input = File::open(path)?;
@@ -67,7 +69,7 @@ fn stream(
             break;
         }
         sha.update(&buffer[..n]);
-        output.write_all(&buffer[..n])?;
+        consume(&buffer[..n])?;
         bytes += n as u64;
         copied(n as u64);
     }
@@ -108,22 +110,42 @@ fn unchanged(path: &Path, original: &Metadata) -> Result<()> {
     Ok(())
 }
 
-// Never delete a source based solely on the catalog. Re-hash the actual archive.
-fn matches(path: &Path, size: u64, hash: &str) -> Result<Option<Metadata>> {
+fn check_archive_parent(path: &Path) -> Result<()> {
+    // Redirecting the day folder can leave the file's own identity unchanged.
+    ensure!(
+        path.parent().unwrap().symlink_metadata()?.is_dir(),
+        "Invalid archive path: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn unchanged_archive(path: &Path, original: &Metadata) -> Result<()> {
+    check_archive_parent(path)?;
+    unchanged(path, original)
+}
+
+fn archive_metadata(path: &Path, size: u64) -> Result<Option<Metadata>> {
     let metadata = match path.symlink_metadata() {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
+    check_archive_parent(path)?;
     ensure!(
-        path.parent().unwrap().symlink_metadata()?.is_dir() && metadata.is_file(),
+        metadata.is_file(),
         "Invalid archive path: {}",
         path.display()
     );
-    if metadata.len() != size {
+    Ok((metadata.len() == size).then_some(metadata))
+}
+
+// Never delete a source based solely on the catalog. Re-hash the actual archive.
+fn matches(path: &Path, size: u64, hash: &str) -> Result<Option<Metadata>> {
+    if archive_metadata(path, size)?.is_none() {
         return Ok(None);
     }
-    let (actual, verified) = stream(path, io::sink(), |_| {})?;
+    let (actual, verified) = stream(path, |_| Ok(()), |_| {})?;
     Ok((actual == hash).then_some(verified))
 }
 
@@ -138,18 +160,13 @@ pub(crate) fn catalog(folder: &Path) -> Result<BTreeMap<String, Record>> {
 }
 
 pub(crate) fn source_hash(path: &Path, size: u64) -> Result<String> {
-    let (hash, metadata) = stream(path, io::sink(), |_| {})?;
+    let (hash, metadata) = stream(path, |_| Ok(()), |_| {})?;
     ensure!(metadata.len() == size, "Video size changed during scan");
     Ok(hash)
 }
 
 impl Record {
-    pub(crate) fn verified(
-        &self,
-        folder: &Path,
-        bytes: u64,
-        hash: &str,
-    ) -> Result<Option<(Imported, Metadata)>> {
+    fn path(&self, folder: &Path) -> Result<PathBuf> {
         // Existing footage may live directly in the library. New imports
         // have one more component for the recording day.
         let relative = Path::new(&self.relative_path);
@@ -163,7 +180,16 @@ impl Record {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
             "Invalid catalog path"
         );
-        let file = folder.join(&self.relative_path);
+        Ok(folder.join(relative))
+    }
+
+    pub(crate) fn verified(
+        &self,
+        folder: &Path,
+        bytes: u64,
+        hash: &str,
+    ) -> Result<Option<(Imported, Metadata)>> {
+        let file = self.path(folder)?;
         Ok(matches(&file, bytes, hash)?.map(|verified| {
             (
                 Imported {
@@ -173,6 +199,89 @@ impl Record {
                 verified,
             )
         }))
+    }
+}
+
+fn open_for_comparison(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    options.open(path)
+}
+
+const SAMPLE_WIDTH: u64 = 32 * 1024;
+const SAMPLE_COUNT: u64 = 9;
+
+fn read_samples(path: &Path, bytes: u64, sampled: &mut u64) -> Result<Vec<(u64, Vec<u8>)>> {
+    let mut file = File::open(path)?;
+    let mut samples = Vec::new();
+    // Anchor the first and last windows at the edges. Read small clips once.
+    let count = if bytes <= SAMPLE_WIDTH * SAMPLE_COUNT {
+        1
+    } else {
+        SAMPLE_COUNT
+    };
+    let width = if count == 1 { bytes } else { SAMPLE_WIDTH };
+    for i in 0..count {
+        let offset = ((bytes - width) as u128 * i as u128 / (SAMPLE_COUNT - 1) as u128) as u64;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0; width as usize];
+        file.read_exact(&mut buf)?;
+        *sampled += width;
+        samples.push((offset, buf));
+    }
+    Ok(samples)
+}
+
+fn samples_match(path: &Path, samples: &[(u64, Vec<u8>)]) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    let mut buf = vec![0; samples[0].1.len()];
+    for (offset, sample) in samples {
+        file.seek(SeekFrom::Start(*offset))?;
+        file.read_exact(&mut buf)?;
+        if &buf != sample {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+struct Candidate {
+    path: PathBuf,
+    file: File,
+    original: Metadata,
+    hash: String,
+    matched: u64,
+    buffer: Vec<u8>,
+}
+
+impl Candidate {
+    fn compare(&mut self, bytes: &[u8]) -> bool {
+        for chunk in bytes.chunks(self.buffer.len()) {
+            let buf = &mut self.buffer[..chunk.len()];
+            if self.file.read_exact(buf).is_err() || buf != chunk {
+                return false;
+            }
+        }
+        self.matched += bytes.len() as u64;
+        true
+    }
+
+    // Only earlier, fully matched chunks were skipped. Rebuild them locally
+    // and let publish() verify the entire staged file against the camera hash.
+    fn stage_prefix(mut self, folder: &Path) -> Result<NamedTempFile> {
+        let mut temp = NamedTempFile::new_in(folder)?;
+        if self.matched > 0 {
+            self.file.rewind()?;
+            let n = io::copy(&mut self.file.take(self.matched), &mut temp)?;
+            ensure!(n == self.matched, "Incomplete archive prefix");
+        }
+        Ok(temp)
     }
 }
 
@@ -188,12 +297,96 @@ impl Library {
         lock.try_lock()
             .context("Cannot lock the destination library")?;
         let records = catalog(folder)?;
+        let mut by_size = BTreeMap::<_, Vec<_>>::new();
+        for (hash, record) in &records {
+            by_size.entry(record.bytes).or_default().push(hash.clone());
+        }
         Ok(Self {
             folder: folder.to_owned(),
             _lock: lock,
             records: Mutex::new(records),
+            by_size,
             publishers: Mutex::default(),
         })
+    }
+
+    // Prefer the original name. A stale hint can only cost a missed shortcut.
+    // Snapshot the paths before doing any I/O outside the catalog mutex.
+    fn candidates(&self, source: &Path, bytes: u64) -> Vec<(String, PathBuf)> {
+        let Some(hashes) = self.by_size.get(&bytes) else {
+            return Vec::new();
+        };
+        let records = self.records.lock().unwrap();
+        let mut paths: Vec<_> = hashes
+            .iter()
+            .filter_map(|hash| Some((hash.clone(), records[hash].path(&self.folder).ok()?)))
+            .collect();
+        if let Some(index) = paths
+            .iter()
+            .position(|(_, path)| path.file_name() == source.file_name())
+        {
+            paths.swap(0, index);
+        }
+        paths
+    }
+
+    fn candidate(&self, source: &Path, bytes: u64) -> Option<Candidate> {
+        self.candidates(source, bytes)
+            .into_iter()
+            .find_map(|(hash, path)| {
+                archive_metadata(&path, bytes).ok()??;
+                let file = open_for_comparison(&path).ok()?;
+                let original = file.metadata().ok()?;
+                if !original.is_file() || original.len() != bytes {
+                    return None;
+                }
+                Some(Candidate {
+                    path,
+                    file,
+                    original,
+                    hash,
+                    matched: 0,
+                    buffer: vec![0; 1024 * 1024],
+                })
+            })
+    }
+
+    // Samples may only opt a clip out of this batch. Never feed a partial
+    // comparison into publication, the duplicate count or removal decisions.
+    pub(crate) fn likely_match(
+        &self,
+        source: &Path,
+        bytes: u64,
+        sampled: &mut u64,
+    ) -> Result<bool> {
+        if bytes == 0 || !self.by_size.contains_key(&bytes) {
+            return Ok(false);
+        }
+        let metadata = source.symlink_metadata()?;
+        ensure!(
+            metadata.is_file() && metadata.len() == bytes,
+            "Video changed during scan"
+        );
+        let mut samples = Vec::new();
+        for (_, path) in self.candidates(source, bytes) {
+            let Ok(Some(archive)) = archive_metadata(&path, bytes) else {
+                continue;
+            };
+            if archive.modified().ok() != Some(metadata.modified()?) {
+                continue;
+            }
+            // Reuse the same camera reads across renamed and same-size candidates.
+            if samples.is_empty() {
+                samples = read_samples(source, bytes, sampled)?;
+            }
+            if samples_match(&path, &samples).unwrap_or(false)
+                && unchanged_archive(&path, &archive).is_ok()
+            {
+                unchanged(source, &metadata)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn save(&self, hash: &str, relative_path: String, bytes: u64) -> Result<()> {
@@ -243,7 +436,7 @@ impl Library {
             staged.context("Duplicate could no longer be verified. Retry the import.")?;
         staged.as_file().set_modified(original.modified()?)?;
         staged.as_file().sync_all()?;
-        let (actual, staged_metadata) = stream(staged.path(), io::sink(), |_| {})?;
+        let (actual, staged_metadata) = stream(staged.path(), |_| Ok(()), |_| {})?;
         ensure!(actual == hash, "Destination hash mismatch");
         let date = day(source)?;
         let dest = self.folder.join(&date);
@@ -297,8 +490,9 @@ impl Library {
         before_removal: impl FnOnce() -> Result<()>,
         copied: impl FnMut(u64),
     ) -> Result<Imported> {
+        let metadata = source.symlink_metadata()?;
         ensure!(
-            source.symlink_metadata()?.is_file()
+            metadata.is_file()
                 && !source
                     .canonicalize()?
                     .starts_with(self.folder.canonicalize()?),
@@ -306,29 +500,60 @@ impl Library {
         );
         // Prevent Windows writers from replacing an open source during verification.
         #[cfg(windows)]
-        let read_guard = {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-            File::options()
-                .read(true)
-                .share_mode(FILE_SHARE_READ)
-                .open(source)?
-        };
-        // A preflight match has no space budget for staging. Revalidate both
-        // files before removal and fail closed if the match has disappeared.
-        let mut temp = if duplicate_only {
+        let read_guard = open_for_comparison(source)?;
+        let mut candidate = self.candidate(source, metadata.len());
+        // A preflight match has no space budget for staging, even if the
+        // comparison fails. In that case publish() must find a verified match.
+        let mut temp = if duplicate_only || candidate.is_some() {
             None
         } else {
             Some(NamedTempFile::new_in(&self.folder)?)
         };
-        let (hash, original) = match &mut temp {
-            Some(file) => stream(source, file, copied)?,
-            None => stream(source, io::sink(), copied)?,
+        let (hash, original) = stream(
+            source,
+            |bytes| {
+                if let Some(mut prior) = candidate.take() {
+                    if prior.compare(bytes) {
+                        candidate = Some(prior);
+                        return Ok(());
+                    }
+                    if !duplicate_only {
+                        temp = Some(prior.stage_prefix(&self.folder)?);
+                    }
+                }
+                if let Some(file) = &mut temp {
+                    file.write_all(bytes)?;
+                }
+                Ok(())
+            },
+            copied,
+        )?;
+        // Keep the compared archive open through the final removal checks.
+        let _archive_guard;
+        let (result, verified) = match candidate {
+            // Equality over every byte proves the source SHA-256 also covers
+            // the archive. A prefix or a catalog entry alone cannot do that.
+            Some(prior) if prior.hash == hash && prior.matched == prior.original.len() => {
+                unchanged_archive(&prior.path, &prior.original)?;
+                _archive_guard = prior.file;
+                (
+                    Imported {
+                        file: prior.path,
+                        duplicate: true,
+                    },
+                    prior.original,
+                )
+            }
+            other => {
+                if !duplicate_only && let Some(prior) = other {
+                    temp = Some(prior.stage_prefix(&self.folder)?);
+                }
+                self.publish(temp, source, &hash, &original)?
+            }
         };
-        let (result, verified) = self.publish(temp, source, &hash, &original)?;
         if move_file {
             before_removal()?;
-            unchanged(&result.file, &verified)?;
+            unchanged_archive(&result.file, &verified)?;
             unchanged(source, &original)?;
             #[cfg(windows)]
             drop(read_guard);
@@ -336,6 +561,117 @@ impl Library {
         }
         Ok(result)
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn redirected_day_folder_during_comparison_or_removal_preserves_source() -> Result<()> {
+    for redirect_during_read in [true, false] {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("out");
+        let source = temp.path().join("a.mp4");
+        fs::write(&source, b"intact")?;
+        let saved = Library::open(&folder)?.ingest(&source, false, || Ok(()))?;
+        let day = saved.file.parent().unwrap();
+        let outside = temp.path().join("outside");
+        let redirect = || -> io::Result<()> {
+            fs::rename(day, &outside)?;
+            std::os::unix::fs::symlink(&outside, day)
+        };
+        let result = Library::open(&folder)?.ingest_with_progress(
+            &source,
+            true,
+            false,
+            || {
+                if !redirect_during_read {
+                    redirect()?;
+                }
+                Ok(())
+            },
+            |_| {
+                if redirect_during_read {
+                    redirect().unwrap();
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(source)?, b"intact");
+    }
+    Ok(())
+}
+
+#[test]
+fn sampling_reuses_camera_reads_and_requires_matching_timestamps() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let folder = temp.path().join("out");
+    let first = temp.path().join("first.mp4");
+    let second = temp.path().join("second.mp4");
+    let size = 1024 * 1024;
+    fs::write(&first, vec![1; size])?;
+    fs::write(&second, vec![2; size])?;
+    let stamp = first.metadata()?.modified()?;
+    let set_time = |file: &Path, time| File::options().write(true).open(file)?.set_modified(time);
+    set_time(&second, stamp)?;
+    let library = Library::open(&folder)?;
+    library.ingest(&first, false, || Ok(()))?;
+    library.ingest(&second, false, || Ok(()))?;
+    drop(library);
+    // The same-name candidate has the wrong content. The other one matches.
+    fs::copy(&second, &first)?;
+    set_time(&first, stamp)?;
+    let library = Library::open(&folder)?;
+    let mut sampled = 0;
+    assert!(library.likely_match(&first, size as u64, &mut sampled)?);
+    assert_eq!(sampled, 288 * 1024);
+    set_time(&first, stamp + std::time::Duration::from_secs(10))?;
+    sampled = 0;
+    assert!(!library.likely_match(&first, size as u64, &mut sampled)?);
+    assert_eq!(sampled, 0);
+    Ok(())
+}
+
+#[test]
+fn reimport_compares_the_whole_archive_without_staging_a_duplicate() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let folder = temp.path().join("out");
+    let source = temp.path().join("clip.mp4");
+    let mut data = vec![7; 5 * 1024 * 1024];
+    fs::write(&source, &data)?;
+    let first = Library::open(&folder)?.ingest(&source, false, || Ok(()))?;
+    let renamed = temp.path().join("renamed.mp4");
+    fs::rename(&source, &renamed)?;
+    let library = Library::open(&folder)?;
+    let entries = fs::read_dir(&folder)?.count();
+    let mut read = 0;
+    let saved = library.ingest_with_progress(
+        &renamed,
+        false,
+        false,
+        || Ok(()),
+        |n| {
+            read += n;
+            assert_eq!(
+                fs::read_dir(&folder).unwrap().count(),
+                entries,
+                "unexpected staging file"
+            );
+        },
+    )?;
+    assert!(saved.duplicate);
+    assert_eq!(saved.file, first.file);
+    assert_eq!(read, data.len() as u64);
+
+    // A matching opening and length must never hide a different ending.
+    *data.last_mut().unwrap() = 8;
+    fs::write(&renamed, &data)?;
+    let distinct = library.ingest(&renamed, true, || Ok(()))?;
+    assert!(!distinct.duplicate);
+    assert!(!renamed.exists());
+    assert_eq!(fs::read(&distinct.file)?, data);
+    *data.last_mut().unwrap() = 7;
+    assert_eq!(fs::read(&first.file)?, data);
+    assert_eq!(catalog(&folder)?.len(), 2);
+    Ok(())
 }
 
 #[test]

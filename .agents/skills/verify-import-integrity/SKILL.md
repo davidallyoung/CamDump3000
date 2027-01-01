@@ -20,6 +20,12 @@ cargo test --locked --lib
 4. Repeat with competing workers. Check every distinct input against the actual saved bytes and reopened catalog. Expect no overwrite or duplicate publication. A second library writer must fail to acquire the lock.
 5. For [space checks](../verify-camdump3000/features/transfer.md), exercise both staging and the duplicate-only path. If the preflight match disappears, retain the original and report an error.
 
+## Repeat imports
+
+Exercise both Copy and Move with skipping enabled. Change one unsampled byte and preserve the modification time. Expect an unverified skip, an unchanged catalog and the original still on the card. Disable skipping and retry to recover both distinct clips. Change the final byte instead and confirm the clip receives full verification. With skipping off, change the compared archive just before removal or let Windows deny that write. The source must survive.
+
+Run `cargo test --locked --lib reimport_compares` and `cargo test --locked --test import matching_timestamp`. Reopen the library and copy a renamed, identical 5 MiB clip. Expect one full camera read, no temporary video and one duplicate. Change only the last byte and move again. Verify both distinct files on disk. Damage the archive instead and restore its modification time. Move must recover the intact bytes before deleting the original.
+
 ## Interrupt and retry
 
 Use [import tests](../../../tests/import.rs) for missing or altered archives, invalid catalog paths, conflicting names and last-second source changes. Windows can deny the competing write while Unix can accept it. Preserve the bytes actually left on the camera.

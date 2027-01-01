@@ -140,6 +140,9 @@ fn check_space(total: u64, free: u64) -> Result<()> {
 pub struct Progress {
     pub meter: Option<Meter>,
     pub found: usize,
+    pub checking_samples: Option<(usize, usize)>,
+    pub skipped: Vec<PathBuf>,
+    pub sampled_bytes: u64,
     pub checking_duplicates: Option<(usize, usize)>,
     pub active: Vec<PathBuf>,
     pub imported: usize,
@@ -150,6 +153,13 @@ pub struct Progress {
     pub removal_blocked: bool,
 }
 
+#[derive(Clone, Copy)]
+pub struct ImportOptions {
+    pub moving: bool,
+    pub workers: usize,
+    pub skip_likely: bool,
+}
+
 pub fn import(
     cameras: &[Volume],
     destination: Option<Destination>,
@@ -157,21 +167,31 @@ pub fn import(
     workers: usize,
     progress: &Mutex<Progress>,
 ) -> Result<()> {
-    import_with_scan(
+    import_with_options(
         cameras,
         destination,
-        moving,
-        workers,
+        ImportOptions {
+            moving,
+            workers,
+            skip_likely: false,
+        },
         progress,
-        volumes::discover,
     )
+}
+
+pub fn import_with_options(
+    cameras: &[Volume],
+    destination: Option<Destination>,
+    options: ImportOptions,
+    progress: &Mutex<Progress>,
+) -> Result<()> {
+    import_with_scan(cameras, destination, options, progress, volumes::discover)
 }
 
 fn import_with_scan(
     cameras: &[Volume],
     destination: Option<Destination>,
-    moving: bool,
-    workers: usize,
+    options: ImportOptions,
     progress: &Mutex<Progress>,
     discover: impl Fn() -> Result<volumes::Snapshot> + Sync,
 ) -> Result<()> {
@@ -235,8 +255,7 @@ fn import_with_scan(
     transfer(
         jobs,
         &dest,
-        moving,
-        workers,
+        options,
         progress,
         |camera| discover()?.require(camera),
         volumes::free_bytes,
@@ -301,12 +320,47 @@ fn split_duplicates<'a>(
 fn transfer(
     jobs: Vec<Job<'_>>,
     dest: &Destination,
-    moving: bool,
-    workers: usize,
+    options: ImportOptions,
     progress: &Mutex<Progress>,
     check_camera: impl Fn(&Volume) -> Result<()> + Sync,
     free_bytes: impl Fn(&Path) -> Option<u64>,
 ) -> Result<()> {
+    let ImportOptions {
+        moving,
+        workers,
+        skip_likely,
+    } = options;
+    // Drop likely matches from the job list entirely, before even a low-space
+    // preflight can read them in full. They can never reach a removal worker.
+    let mut opened = None;
+    let jobs = if skip_likely {
+        let library = Library::open(&dest.path)?;
+        let count = jobs.len();
+        let mut remaining = Vec::new();
+        for (index, job) in jobs.into_iter().enumerate() {
+            progress.lock().unwrap().checking_samples = Some((index + 1, count));
+            let (_, camera, ref path, size) = job;
+            let mut sampled = 0;
+            let result = validate(camera, path, dest)
+                .and_then(|()| library.likely_match(path, size, &mut sampled));
+            let mut state = progress.lock().unwrap();
+            state.sampled_bytes += sampled;
+            match result {
+                Ok(true) => state.skipped.push(job.2),
+                Ok(false) => remaining.push(job),
+                Err(error) => state.errors.push(format!("{} — {error:#}", path.display())),
+            }
+        }
+        progress.lock().unwrap().checking_samples = None;
+        dest.check()?;
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        opened = Some(library);
+        remaining
+    } else {
+        jobs
+    };
     let free = || {
         free_bytes(&dest.path)
             .context("Cannot check free space. Check the destination drive and retry.")
@@ -326,7 +380,10 @@ fn transfer(
         }
         (copies, duplicates)
     };
-    let library = Library::open(&dest.path)?;
+    let library = match opened {
+        Some(lib) => lib,
+        None => Library::open(&dest.path)?,
+    };
     {
         let mut state = progress.lock().unwrap();
         state.checking_duplicates = None;
@@ -396,6 +453,15 @@ fn transfer(
     Ok(())
 }
 
+#[cfg(test)]
+fn verified(moving: bool, workers: usize) -> ImportOptions {
+    ImportOptions {
+        moving,
+        workers,
+        skip_likely: false,
+    }
+}
+
 #[test]
 fn duplicate_or_replaced_camera_is_rejected_before_scanning() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -411,13 +477,13 @@ fn duplicate_or_replaced_camera_is_rejected_before_scanning() -> Result<()> {
     let state = Mutex::new(Progress::default());
     for moving in [false, true] {
         let inputs = [first.clone(), other.clone()];
-        let error = import_with_scan(&inputs, None, moving, 1, &state, || {
+        let error = import_with_scan(&inputs, None, verified(moving, 1), &state, || {
             panic!("reject duplicate inputs before probing drives")
         })
         .unwrap_err();
         assert!(error.to_string().contains("share a volume ID"));
         // A different root with the same ID appeared during confirmation.
-        let error = import_with_scan(&inputs[..1], None, moving, 1, &state, || {
+        let error = import_with_scan(&inputs[..1], None, verified(moving, 1), &state, || {
             volumes::Snapshot::new(vec![other.root.clone()], vec![other.clone()])
         })
         .unwrap_err();
@@ -450,8 +516,7 @@ fn parallel_progress_and_volume_guards() -> Result<()> {
         import_with_scan(
             std::slice::from_ref(&camera),
             Some(dest.clone()),
-            true,
-            3,
+            verified(true, 3),
             &status,
             || volumes::Snapshot::new(vec![camera.root.clone()], vec![camera.clone()]),
         )
@@ -466,8 +531,7 @@ fn parallel_progress_and_volume_guards() -> Result<()> {
     transfer(
         jobs,
         &dest,
-        true,
-        3,
+        verified(true, 3),
         &status,
         |_| Ok(()),
         volumes::free_bytes,
@@ -543,8 +607,7 @@ fn insufficient_space_leaves_sources_and_library_untouched() -> Result<()> {
         let error = transfer(
             jobs,
             &dest,
-            moving,
-            3,
+            verified(moving, 3),
             &status,
             |_| Ok(()),
             volumes::free_bytes,
@@ -579,6 +642,134 @@ mod low_space {
     }
 
     #[test]
+    fn sampling_a_changed_source_does_not_block_healthy_clips() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let camera = card(&temp.path().join("Camera"))?;
+        let folder = tempfile::tempdir()?;
+        let dest = Destination::new(folder.path().to_owned())?;
+        let stale = job(&camera, "changed.mp4", b"before")?;
+        Library::open(&dest.path)?.ingest(&stale.2, false, || Ok(()))?;
+        fs::write(&stale.2, b"after")?;
+        let healthy = job(&camera, "healthy.mp4", b"intact clip")?;
+        let state = Mutex::new(Progress::default());
+        transfer(
+            vec![stale.clone(), healthy.clone()],
+            &dest,
+            ImportOptions {
+                moving: true,
+                workers: 1,
+                skip_likely: true,
+            },
+            &state,
+            |_| Ok(()),
+            |_| Some(SPACE_RESERVE + 100),
+        )?;
+        let end = state.into_inner()?;
+        assert_eq!((end.errors.len(), end.imported), (1, 1));
+        assert!(end.skipped.is_empty());
+        assert_eq!(fs::read(stale.2)?, b"after");
+        assert!(!healthy.2.exists());
+        assert!(
+            scan(&dest.path)?
+                .iter()
+                .any(|p| fs::read(p).unwrap() == b"intact clip")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sampled_skips_never_reach_preflight_or_removal_even_on_a_false_match() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let camera = card(&temp.path().join("Camera"))?;
+        let folder = tempfile::tempdir()?;
+        let dest = Destination::new(folder.path().to_owned())?;
+        let mut bytes = vec![42; 4 * 1024 * 1024];
+        let clip = job(&camera, "clip.mp4", &bytes)?;
+        let saved = Library::open(&dest.path)?.ingest(&clip.2, false, || Ok(()))?;
+        let timestamp = saved.file.metadata()?.modified()?;
+        let catalog = fs::read(dest.path.join(".camdump3000.json"))?;
+        for moving in [false, true] {
+            if moving {
+                // A change between the first two windows is deliberately missed.
+                bytes[100_000] ^= 1;
+                fs::write(&clip.2, &bytes)?;
+                fs::File::options()
+                    .write(true)
+                    .open(&clip.2)?
+                    .set_modified(timestamp)?;
+            }
+            let state = Mutex::new(Progress::default());
+            transfer(
+                vec![clip.clone()],
+                &dest,
+                ImportOptions {
+                    moving,
+                    workers: 2,
+                    skip_likely: true,
+                },
+                &state,
+                |_| panic!("skips cannot authorize removal"),
+                |_| panic!("no space needed"),
+            )?;
+            let end = state.into_inner()?;
+            assert_eq!(end.skipped, std::slice::from_ref(&clip.2));
+            assert_eq!(end.sampled_bytes, 9 * 32 * 1024);
+            assert_eq!((end.imported, end.duplicates), (0, 0));
+            assert!(end.errors.is_empty() && end.meter.is_none());
+            assert_eq!(fs::read(&clip.2)?, bytes);
+            assert_eq!(fs::read(dest.path.join(".camdump3000.json"))?, catalog);
+        }
+        let retry = Library::open(&dest.path)?.ingest(&clip.2, true, || Ok(()))?;
+        assert!(!retry.duplicate);
+        assert_eq!(fs::read(retry.file)?, bytes);
+        assert!(!clip.2.exists());
+        assert_eq!(fs::read(saved.file)?[100_000], 42);
+        Ok(())
+    }
+
+    #[test]
+    fn sampled_move_keeps_renamed_matches_and_verifies_changed_endings() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let camera = card(&temp.path().join("Camera"))?;
+        let folder = tempfile::tempdir()?;
+        let dest = Destination::new(folder.path().to_owned())?;
+        let mut bytes = vec![1; 1024 * 1024];
+        let mut clip = job(&camera, "old.mp4", &bytes)?;
+        let saved = Library::open(&dest.path)?.ingest(&clip.2, false, || Ok(()))?;
+        let renamed = camera.root.join("renamed.mp4");
+        fs::rename(&clip.2, &renamed)?;
+        clip.2 = renamed;
+        *bytes.last_mut().unwrap() = 2;
+        let new = job(&camera, "changed.mp4", &bytes)?;
+        fs::File::options()
+            .write(true)
+            .open(&new.2)?
+            .set_modified(saved.file.metadata()?.modified()?)?;
+        let state = Mutex::new(Progress::default());
+        transfer(
+            vec![clip.clone(), new.clone()],
+            &dest,
+            ImportOptions {
+                moving: true,
+                workers: 2,
+                skip_likely: true,
+            },
+            &state,
+            |_| Ok(()),
+            |_| Some(SPACE_RESERVE + new.3),
+        )?;
+        let end = state.into_inner()?;
+        assert!(end.errors.is_empty());
+        assert_eq!((end.imported, end.duplicates), (1, 0));
+        assert_eq!(end.sampled_bytes, 2 * 9 * 32 * 1024);
+        assert_eq!(end.meter.unwrap().stats().transferred, new.3);
+        assert!(clip.2.exists() && !new.2.exists());
+        assert_eq!(end.skipped, [clip.2]);
+        assert_eq!(fs::read(saved.file.with_file_name("changed.mp4"))?, bytes);
+        Ok(())
+    }
+
+    #[test]
     fn collision_before_removal_preserves_new_and_duplicate_sources() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let camera = card(&temp.path().join("Camera"))?;
@@ -594,8 +785,7 @@ mod low_space {
         transfer(
             jobs,
             &dest,
-            true,
-            1,
+            verified(true, 1),
             &state,
             |selected| {
                 // The clone appears only during the first removal check.
@@ -642,8 +832,7 @@ mod low_space {
             transfer(
                 jobs,
                 &dest,
-                moving,
-                4,
+                verified(moving, 4),
                 &state,
                 |_| Ok(()),
                 |_| {
@@ -682,8 +871,7 @@ mod low_space {
             let err = transfer(
                 vec![clip.clone()],
                 &dest,
-                true,
-                3,
+                verified(true, 3),
                 &state,
                 |_| Ok(()),
                 |_| Some(SPACE_RESERVE),
@@ -712,8 +900,7 @@ mod low_space {
             let error = transfer(
                 jobs.clone(),
                 &dest,
-                true,
-                3,
+                verified(true, 3),
                 &state,
                 |_| Ok(()),
                 |_| {
@@ -752,8 +939,7 @@ mod low_space {
         transfer(
             vec![clip.clone()],
             &dest,
-            true,
-            3,
+            verified(true, 3),
             &state,
             |_| Ok(()),
             |_| {

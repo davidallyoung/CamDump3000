@@ -118,6 +118,45 @@ fn missing_or_corrupt_copy_never_authorizes_removal() -> Result<()> {
 }
 
 #[test]
+fn last_second_change_to_compared_archive_preserves_source() -> Result<()> {
+    let f = Fixture::new()?;
+    let source = f.clip(NAME, b"original")?;
+    let saved = Library::open(&f.output)?.ingest(&source, false, || Ok(()))?;
+    let result = Library::open(&f.output)?.ingest(&source, true, || {
+        fs::write(&saved.file, b"modified")?;
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read(source)?, b"original");
+    Ok(())
+}
+
+#[test]
+fn matching_timestamp_and_opening_bytes_cannot_hide_archive_damage() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut clip = vec![42; 5 * 1024 * 1024];
+    let source = f.clip(NAME, &clip)?;
+    let saved = Library::open(&f.output)?.ingest(&source, false, || Ok(()))?;
+    let timestamp = source.metadata()?.modified()?;
+    *clip.last_mut().unwrap() ^= 1;
+    fs::write(&saved.file, &clip)?;
+    fs::File::options()
+        .write(true)
+        .open(&saved.file)?
+        .set_modified(timestamp)?;
+    assert_eq!(saved.file.metadata()?.modified()?, timestamp);
+
+    // The move must recover the intact bytes before removing the original.
+    let repaired = Library::open(&f.output)?.ingest(&source, true, || Ok(()))?;
+    assert!(!repaired.duplicate);
+    assert_eq!(fs::read(saved.file)?, clip);
+    *clip.last_mut().unwrap() ^= 1;
+    assert_eq!(fs::read(repaired.file)?, clip);
+    assert!(!source.exists());
+    Ok(())
+}
+
+#[test]
 fn concurrent_moves_handle_duplicate_hashes_and_filename_collisions() -> Result<()> {
     let f = Fixture::new()?;
     let library = Library::open(&f.output)?;
