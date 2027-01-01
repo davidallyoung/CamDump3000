@@ -1,5 +1,6 @@
 pub mod library;
 pub mod meter;
+pub mod usb;
 pub mod volumes;
 
 use anyhow::{Context, Result, ensure};

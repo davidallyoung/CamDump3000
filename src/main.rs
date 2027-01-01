@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use camdump3000::{
     Destination, Progress, default_folder, import,
     meter::Stats,
+    usb::{Speed, link_speed},
     volumes::{Volume, mounted},
 };
 use eframe::egui::{self, Color32, RichText};
@@ -29,7 +30,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "CamDump3000 1.1",
+        "CamDump3000 1.2",
         options,
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::light());
@@ -50,7 +51,20 @@ fn main() -> eframe::Result {
             let monitor = state.clone();
             let ctx = cc.egui_ctx.clone();
             thread::spawn(move || {
+                // Probe only when the list changes, outside the UI lock. USB metadata
+                // never participates in camera selection or permission to import.
+                let mut previous = Vec::new();
                 loop {
+                    let cameras = monitor.lock().unwrap().connected.clone();
+                    if cameras != previous {
+                        let links = cameras
+                            .iter()
+                            .map(|v| (v.id.clone(), link_speed(&v.root)))
+                            .collect();
+                        monitor.lock().unwrap().links = links;
+                        previous = cameras;
+                        ctx.request_repaint();
+                    }
                     thread::sleep(Duration::from_secs(2));
                     let now = mounted();
                     monitor.lock().unwrap().poll(now);
@@ -120,6 +134,7 @@ struct Window(Arc<Mutex<App>>);
 struct App {
     settings: Settings,
     connected: Vec<Volume>,
+    links: BTreeMap<String, Option<Speed>>,
     pending: Vec<Volume>,
     job: Option<JoinHandle<Result<()>>>,
     progress: Arc<Mutex<Progress>>,
@@ -220,7 +235,7 @@ impl App {
             .set_buttons(rfd::MessageButtons::OkCancel).show() == rfd::MessageDialogResult::Ok
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui) {
+    fn controls(&mut self, ui: &mut egui::Ui, busy: bool) {
         let mut changed = false;
         ui.strong("Camera volumes");
         let mut choices = self.settings.cameras.clone();
@@ -238,11 +253,20 @@ impl App {
             } else {
                 format!("{name}  (offline)")
             };
-            if ui
-                .checkbox(&mut selected, label)
-                .on_hover_text(&id)
-                .changed()
-            {
+            let toggled = ui
+                .horizontal(|ui| {
+                    let response = ui
+                        .add_enabled(!busy, egui::Checkbox::new(&mut selected, label))
+                        .on_hover_text(&id);
+                    if online {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            show_usb(ui, self.links.get(&id).copied());
+                        });
+                    }
+                    response.changed()
+                })
+                .inner;
+            if toggled {
                 if selected
                     && self
                         .settings
@@ -261,6 +285,9 @@ impl App {
                 }
                 changed = true;
             }
+        }
+        if busy {
+            ui.disable();
         }
         ui.separator();
         ui.horizontal(|ui| {
@@ -433,6 +460,32 @@ impl App {
     }
 }
 
+fn show_usb(ui: &mut egui::Ui, link: Option<Option<Speed>>) {
+    let (label, color, hint) = match link {
+        None => (
+            "Checking USB…",
+            MUTED,
+            "Reading the device connection speed.",
+        ),
+        Some(None) => (
+            "Speed unavailable",
+            MUTED,
+            "No USB link speed was reported for this volume.",
+        ),
+        Some(Some(speed @ (Speed::Full | Speed::High))) => (
+            speed.label(),
+            Color32::from_rgb(151, 83, 6),
+            "For a USB 3 camera, try a 5 Gbps or faster data cable after the import finishes.",
+        ),
+        Some(Some(speed)) => (
+            speed.label(),
+            TEAL,
+            "Negotiated USB link speed. Actual file transfers are measured separately in MB/s.",
+        ),
+    };
+    ui.colored_label(color, label).on_hover_text(hint);
+}
+
 fn data_size(bytes: u64) -> String {
     match bytes {
         0..=999 => format!("{bytes} B"),
@@ -515,7 +568,7 @@ impl eframe::App for Window {
                     app.status(ui);
                     ui.add_space(5.);
                     ui.separator();
-                    ui.add_enabled_ui(!busy, |ui| app.controls(ui));
+                    ui.scope(|ui| app.controls(ui, busy));
                 });
             });
         if app.job.is_some() {

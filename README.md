@@ -2,17 +2,18 @@
 
 A Rust desktop app that imports MP4 videos from selected camera drives on macOS and Windows. Automatic moves start **off**.
 
-## Version 1.1
+## Version 1.2
 
-The versioned builds are separate apps. Close any previous version after it finishes importing before opening 1.1. Both versions use the same camera selections, destination, automatic move setting and hash catalog.
+The versioned builds are separate apps. Close any previous version after it finishes importing before opening 1.2. All versions use the same camera selections, destination, automatic move setting and hash catalog.
 
+- Each connected camera volume shows its negotiated USB speed. USB 2.0 at 480 Mbps appears in amber, USB 3.0 at 5 Gbps or faster in teal. These are link rates in bits per second. The transfer display measures actual file data in bytes per second. If the OS cannot identify a USB link, the app shows “Speed unavailable”.
 - The progress bar counts camera bytes across all workers. The app holds the last percent until verification finishes.
 - Current speed is the combined MB/s over the last five seconds. Remaining is the amount of camera data left to read. After three seconds the estimate uses the batch average, including verification delays. During the final checks the estimate changes to “Verifying…”.
 - The completion summary shows average speed, bytes transferred from the camera and elapsed transfer time. These include reading duplicate clips. Reading back the destination for verification adds time without increasing the byte count.
 
 ## First import
 
-1. Open **CamDump3000 1.1.app** on macOS or **CamDump3000 1.1.exe** on Windows. Connect the camera in USB storage mode or insert its SD card. Each volume must be mounted as a drive with a DCIM folder. MTP and PTP devices without a mounted drive are unsupported.
+1. Open **CamDump3000 1.2.app** on macOS or **CamDump3000 1.2.exe** on Windows. Connect the camera in USB storage mode or insert its SD card. Each volume must be mounted as a drive with a DCIM folder. MTP and PTP devices without a mounted drive are unsupported.
 2. Check the camera volumes to include. For a DJI camera with internal storage and a card, select both if you want both imported. Selection follows the volume ID, so a replacement card needs its own selection.
 3. Choose a destination folder or keep the default CamDump3000 folder under Movies on macOS or Videos on Windows. A custom destination must already exist and be mounted before the camera connects.
 4. Use **Copy now** to keep the originals, or **Move now** to remove each original after verification. Wait for the import to finish before ejecting the camera.
@@ -35,8 +36,9 @@ Use stable Rust 1.89 or newer. For this local worktree, run `source .build/stats
 
 ```sh
 cargo test --locked
+cargo run --locked --example links
 cargo run --locked --example scan
 cargo build --release --locked
 ```
 
-The scan example only lists camera names and counts by day. Tests use temporary files. On macOS, run `./build-mac.sh` to package and locally sign the app in `builds/1.1/`. On Windows, the release build produces `target\release\camdump3000.exe`. These local builds are for personal use and have no publisher certificate.
+The links example checks connection rates without reading videos. The scan example only lists camera names and counts by day. Tests use temporary files. On macOS, run `./build-mac.sh` to package and locally sign the app in `builds/1.2/`. On Windows, the release build produces `target\release\camdump3000.exe`. These local builds are for personal use and have no publisher certificate.
