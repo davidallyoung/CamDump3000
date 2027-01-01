@@ -30,7 +30,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "CamDump3000 1.4",
+        "CamDump3000 1.5",
         options,
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::light());
@@ -435,8 +435,14 @@ impl App {
         let done = state.imported + state.duplicates;
         let busy = self.job.is_some();
         let stats = state.meter.as_ref().map(|meter| meter.stats());
+        let checking;
         let title = if busy && stats.is_none() {
-            "Scanning camera…"
+            if let Some((current, count)) = state.checking_duplicates {
+                checking = format!("Checking for duplicates… {current} of {count}");
+                &checking
+            } else {
+                "Scanning camera…"
+            }
         } else if busy && stats.as_ref().is_some_and(|s| s.remaining == 0) {
             "Finishing verification…"
         } else if busy && self.moving {

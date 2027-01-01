@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")"
 cargo build --locked --release
-app="builds/1.4/CamDump3000 1.4.app"
+app="builds/1.5/CamDump3000 1.5.app"
 mkdir -p "$app/Contents/MacOS"
 cp Info.plist "$app/Contents/"
 cp "${CARGO_TARGET_DIR:-target}/release/camdump3000" "$app/Contents/MacOS/CamDump3000"

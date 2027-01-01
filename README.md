@@ -2,11 +2,13 @@
 
 A Rust desktop app that imports MP4 videos from selected camera drives on macOS and Windows. Automatic moves start **off**.
 
-## Version 1.4
+## Version 1.5
 
-The versioned builds are separate apps. Close any previous version after it finishes importing before opening 1.4. All versions use the same camera selections, destination, automatic move setting and hash catalog.
+The versioned builds are separate apps. Close any previous version after it finishes importing before opening 1.5. All versions use the same camera selections, destination, automatic move setting and hash catalog.
 
-- After scanning, **Copy now**, **Move now** and automatic moves check the destination again before transferring anything. The estimate includes every selected MP4 plus 16 MB for catalog updates and filesystem overhead. Duplicates only become known during copying, so the estimate can be high. If space is insufficient or unreadable, the batch stops. Free the indicated amount or choose another drive, then retry manually. Other apps can still use space during a transfer.
+- Before **Copy now**, **Move now** or an automatic move, the app checks whether the entire batch fits with 16 MB left for catalog updates and filesystem overhead. If it fits, copying starts immediately.
+- If space is tight, **Checking for duplicates** shows progress as the app hashes clips whose sizes match catalog entries or other clips in the batch. It verifies the actual archived files and counts each new SHA-256 hash once across all selected volumes. This can add a second read of candidate clips. The transfer meter starts after this check.
+- The app checks free space again before transferring anything. If the new videos plus the buffer still won't fit, the warning shows how much more space you need, and the Duplicates counter shows how many clips were excluded. Free space or choose another drive and retry. If the available space cannot be read, the batch stops. Other apps can still use space during a transfer.
 - The Destination row shows space available to your account on the selected drive. It refreshes every two seconds during imports and while idle. If the chosen folder is missing or the drive has been replaced, the reading becomes unavailable.
 - Each connected camera volume shows its negotiated USB speed. USB 2.0 at 480 Mbps appears in amber, USB 3.0 at 5 Gbps or faster in teal. These are link rates in bits per second. The transfer display measures actual file data in bytes per second. If the OS cannot identify a USB link, the app shows “Speed unavailable”.
 - The progress bar counts camera bytes across all workers. The app holds the last percent until verification finishes.
@@ -15,7 +17,7 @@ The versioned builds are separate apps. Close any previous version after it fini
 
 ## First import
 
-1. Open **CamDump3000 1.4.app** on macOS or **CamDump3000 1.4.exe** on Windows. Connect the camera in USB storage mode or insert its SD card. Each volume must be mounted as a drive with a DCIM folder. MTP and PTP devices without a mounted drive are unsupported.
+1. Open **CamDump3000 1.5.app** on macOS or **CamDump3000 1.5.exe** on Windows. Connect the camera in USB storage mode or insert its SD card. Each volume must be mounted as a drive with a DCIM folder. MTP and PTP devices without a mounted drive are unsupported.
 2. Check the camera volumes to include. For a DJI camera with internal storage and a card, select both if you want both imported. Selection follows the volume ID, so a replacement card needs its own selection.
 3. Choose a destination folder or keep the default CamDump3000 folder under Movies on macOS or Videos on Windows. A custom destination must already exist and be mounted before the camera connects.
 4. Use **Copy now** to keep the originals, or **Move now** to remove each original after verification. Wait for the import to finish before ejecting the camera.
@@ -29,12 +31,12 @@ To launch the app when you sign in, add it to Login Items on macOS or put a shor
 - Folder names use the DJI recording start date when present in the filename, otherwise the local modification date. A clip starting just before midnight goes into the day it started. A typical path is `2026-12-31/DJI_20261231235836_0013_D.MP4`.
 - The app hashes the video with SHA-256 while copying it to a temporary file, then verifies the stored bytes. The destination's `.camdump3000.json` maps hashes to relative paths and sizes. Keep this file with the library. The adjacent lock file prevents simultaneous writes by two app instances.
 - A duplicate counts separately from a newly imported file. **Move also removes verified duplicates from the camera.** The app rechecks the actual archived file before trusting a match. Missing or changed copies are imported again. Different videos with the same filename receive numbered suffixes.
-- Three transfers run in parallel by default. Click or drag the number to select 1–8. Higher settings can slow a single USB drive. Allow space for a temporary copy of each active file, even when checking duplicates.
+- Three transfers run in parallel by default. Click or drag the number to select 1–8. Higher settings can slow a single USB drive. When the space check identifies duplicates, the app saves new clips first, then verifies those duplicates again without writing temporary copies. If a match can no longer be verified, the original stays on the camera.
 - On error, inspect the file messages and retry the affected volume. Successful moves stay complete. A verified import is still a single copy, so keep a separate backup.
 
 ## Build and test
 
-Use stable Rust 1.89 or newer. For this local worktree, run `source .build/stats-env` from the main checkout, then `cd worktrees/transfer-stats` to work on the feature with the local toolchain.
+Use stable Rust 1.89 or newer. To use the local toolchain on this Mac, run `source .build/stats-env` from the main checkout.
 
 ```sh
 cargo test --locked
@@ -43,4 +45,4 @@ cargo run --locked --example scan
 cargo build --release --locked
 ```
 
-The links example checks connection rates without reading videos. The scan example only lists camera names and counts by day. Tests use temporary files. On macOS, run `./build-mac.sh` to package and locally sign the app in `builds/1.4/`. On Windows, the release build produces `target\release\camdump3000.exe`. These local builds are for personal use and have no publisher certificate.
+The links example checks connection rates without reading videos. The scan example only lists camera names and counts by day. Tests use temporary files. On macOS, run `./build-mac.sh` to package and locally sign the app in `builds/1.5/`. On Windows, the release build produces `target\release\camdump3000.exe`. These local builds are for personal use and have no publisher certificate.

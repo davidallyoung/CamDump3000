@@ -13,9 +13,9 @@ use tempfile::NamedTempFile;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Record {
+pub(crate) struct Record {
     relative_path: String,
-    bytes: u64,
+    pub(crate) bytes: u64,
 }
 
 #[derive(Debug)]
@@ -129,6 +129,53 @@ fn matches(path: &Path, size: u64, hash: &str) -> Result<Option<Metadata>> {
 
 const INDEX: &str = ".camdump3000.json";
 
+pub(crate) fn catalog(folder: &Path) -> Result<BTreeMap<String, Record>> {
+    match fs::read(folder.join(INDEX)) {
+        Ok(json) => serde_json::from_slice(&json).context("Invalid import index"),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn source_hash(path: &Path, size: u64) -> Result<String> {
+    let (hash, metadata) = stream(path, io::sink(), |_| {})?;
+    ensure!(metadata.len() == size, "Video size changed during scan");
+    Ok(hash)
+}
+
+impl Record {
+    pub(crate) fn verified(
+        &self,
+        folder: &Path,
+        bytes: u64,
+        hash: &str,
+    ) -> Result<Option<(Imported, Metadata)>> {
+        // Existing footage may live directly in the library. New imports
+        // have one more component for the recording day.
+        let relative = Path::new(&self.relative_path);
+        let mut parts = relative.components();
+        ensure!(
+            matches!(
+                (parts.next(), parts.next(), parts.next()),
+                (Some(Normal(_)), None | Some(Normal(_)), None)
+            ) && relative
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
+            "Invalid catalog path"
+        );
+        let file = folder.join(&self.relative_path);
+        Ok(matches(&file, bytes, hash)?.map(|verified| {
+            (
+                Imported {
+                    file,
+                    duplicate: true,
+                },
+                verified,
+            )
+        }))
+    }
+}
+
 impl Library {
     pub fn open(folder: &Path) -> Result<Self> {
         fs::create_dir_all(folder)?;
@@ -140,11 +187,7 @@ impl Library {
             .open(folder.join(".camdump3000.lock"))?;
         lock.try_lock()
             .context("Cannot lock the destination library")?;
-        let records = match fs::read(folder.join(INDEX)) {
-            Ok(json) => serde_json::from_slice(&json).context("Invalid import index")?,
-            Err(e) if e.kind() == ErrorKind::NotFound => BTreeMap::new(),
-            Err(e) => return Err(e.into()),
-        };
+        let records = catalog(folder)?;
         Ok(Self {
             folder: folder.to_owned(),
             _lock: lock,
@@ -173,7 +216,7 @@ impl Library {
 
     fn publish(
         &self,
-        mut staged: NamedTempFile,
+        staged: Option<NamedTempFile>,
         source: &Path,
         hash: &str,
         original: &Metadata,
@@ -190,32 +233,14 @@ impl Library {
         let _guard = gate.lock().unwrap();
         let prior = self.records.lock().unwrap().get(hash).cloned();
         let bytes = original.len();
-        if let Some(record) = prior {
-            // Existing footage may live directly in the library. New imports
-            // have one more component for the recording day.
-            let relative = Path::new(&record.relative_path);
-            let mut parts = relative.components();
-            ensure!(
-                matches!(
-                    (parts.next(), parts.next(), parts.next()),
-                    (Some(Normal(_)), None | Some(Normal(_)), None)
-                ) && relative
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
-                "Invalid catalog path"
-            );
-            let file = self.folder.join(record.relative_path);
-            if let Some(verified) = matches(&file, bytes, hash)? {
-                return Ok((
-                    Imported {
-                        file,
-                        duplicate: true,
-                    },
-                    verified,
-                ));
-            }
+        if let Some(record) = prior
+            && let Some(saved) = record.verified(&self.folder, bytes, hash)?
+        {
+            return Ok(saved);
         }
 
+        let mut staged =
+            staged.context("Duplicate could no longer be verified. Retry the import.")?;
         staged.as_file().set_modified(original.modified()?)?;
         staged.as_file().sync_all()?;
         let (actual, staged_metadata) = stream(staged.path(), io::sink(), |_| {})?;
@@ -261,13 +286,14 @@ impl Library {
         move_file: bool,
         before_removal: impl FnOnce() -> Result<()>,
     ) -> Result<Imported> {
-        self.ingest_with_progress(source, move_file, before_removal, |_| {})
+        self.ingest_with_progress(source, move_file, false, before_removal, |_| {})
     }
 
     pub(crate) fn ingest_with_progress(
         &self,
         source: &Path,
         move_file: bool,
+        duplicate_only: bool,
         before_removal: impl FnOnce() -> Result<()>,
         copied: impl FnMut(u64),
     ) -> Result<Imported> {
@@ -288,8 +314,17 @@ impl Library {
                 .share_mode(FILE_SHARE_READ)
                 .open(source)?
         };
-        let mut temp = NamedTempFile::new_in(&self.folder)?;
-        let (hash, original) = stream(source, &mut temp, copied)?;
+        // A preflight match has no space budget for staging. Revalidate both
+        // files before removal and fail closed if the match has disappeared.
+        let mut temp = if duplicate_only {
+            None
+        } else {
+            Some(NamedTempFile::new_in(&self.folder)?)
+        };
+        let (hash, original) = match &mut temp {
+            Some(file) => stream(source, file, copied)?,
+            None => stream(source, io::sink(), copied)?,
+        };
         let (result, verified) = self.publish(temp, source, &hash, &original)?;
         if move_file {
             before_removal()?;
@@ -312,7 +347,8 @@ fn reports_partial_transfers_without_counting_verification_again() -> Result<()>
     let library = Library::open(&temp.path().join("out"))?;
     for duplicate in [false, true] {
         let mut chunks = Vec::new();
-        let result = library.ingest_with_progress(&source, false, || Ok(()), |n| chunks.push(n))?;
+        let result =
+            library.ingest_with_progress(&source, false, false, || Ok(()), |n| chunks.push(n))?;
         assert_eq!(result.duplicate, duplicate);
         assert!(chunks.len() > 1);
         assert_eq!(chunks.iter().sum::<u64>(), size);

@@ -8,6 +8,7 @@ use library::Library;
 use meter::Meter;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -109,34 +110,37 @@ pub fn data_size(bytes: u64) -> String {
     }
 }
 
-// Hashes are established during staging. Every clip could be new, and the
-// temporary video becomes the final file, so count each clip exactly once.
 const SPACE_RESERVE: u64 = 16_000_000; // Catalog updates and filesystem overhead.
+type Job<'a> = (usize, &'a Volume, PathBuf, u64);
 
-fn check_space(mut sizes: impl Iterator<Item = u64>, free: Option<u64>) -> Result<u64> {
-    let free = free.context(
-        "Import stopped before copying. Could not check free space. Check the destination drive and retry.",
-    )?;
-    let required = sizes
-        .try_fold(SPACE_RESERVE, u64::checked_add)
-        .context("Import stopped. The combined video size is too large to calculate.")?;
+fn batch_size(mut sizes: impl Iterator<Item = u64>) -> Result<u64> {
+    sizes
+        .try_fold(0, u64::checked_add)
+        .context("Import stopped. The combined video size is too large to calculate.")
+}
+
+fn check_space(total: u64, free: u64) -> Result<()> {
+    let required = total
+        .checked_add(SPACE_RESERVE)
+        .context("Import size overflow")?;
     ensure!(
         free >= required,
         "Not enough space on the destination drive. No files were transferred.\n\
-         This batch needs {} including a {} MB buffer. The drive has {} free.\n\
+         After excluding duplicates, this batch needs {} including a {} MB buffer. The drive has {} free.\n\
          Free up about {} or choose another drive, then retry.",
         data_size(required),
         SPACE_RESERVE / 1_000_000,
         data_size(free),
         data_size(required - free)
     );
-    Ok(required - SPACE_RESERVE)
+    Ok(())
 }
 
 #[derive(Default)]
 pub struct Progress {
     pub meter: Option<Meter>,
     pub found: usize,
+    pub checking_duplicates: Option<(usize, usize)>,
     pub active: Vec<PathBuf>,
     pub imported: usize,
     pub duplicates: usize,
@@ -198,68 +202,140 @@ pub fn import(
         cameras.iter().all(|c| c.id != dest.id),
         "Choose a destination outside the camera"
     );
-    transfer(jobs, &dest, moving, workers, progress)
+    transfer(jobs, &dest, moving, workers, progress, volumes::free_bytes)
+}
+
+fn validate(camera: &Volume, path: &Path, dest: &Destination) -> Result<()> {
+    ensure!(
+        volume_id(path)? == camera.id,
+        "Camera disconnected or replaced"
+    );
+    dest.check()
+}
+
+// Only equal sizes can match. The first occurrence of each hash needs space
+// unless a full read of the indexed video confirms it is already archived.
+fn split_duplicates<'a>(
+    jobs: Vec<Job<'a>>,
+    dest: &Destination,
+    progress: &Mutex<Progress>,
+) -> Result<(Vec<Job<'a>>, Vec<Job<'a>>)> {
+    let catalog = library::catalog(&dest.path)?;
+    let mut sizes: HashSet<_> = catalog.values().map(|record| record.bytes).collect();
+    let mut candidates = HashSet::new();
+    for &(_, _, _, size) in &jobs {
+        if size > 0 && !sizes.insert(size) {
+            candidates.insert(size);
+        }
+    }
+    let count = jobs
+        .iter()
+        .filter(|job| candidates.contains(&job.3))
+        .count();
+    let mut checked = 0;
+    let mut hashes = HashSet::new();
+    let mut copies = Vec::new();
+    let mut duplicates = Vec::new();
+    for job in jobs {
+        let (_, camera, ref path, size) = job;
+        if candidates.contains(&size) {
+            checked += 1;
+            progress.lock().unwrap().checking_duplicates = Some((checked, count));
+            validate(camera, path, dest)?;
+            let hash = library::source_hash(path, size)
+                .with_context(|| format!("Could not check {}", path.display()))?;
+            let archived = match catalog.get(&hash) {
+                Some(record) if !hashes.contains(&hash) => {
+                    record.verified(&dest.path, size, &hash)?.is_some()
+                }
+                _ => false,
+            };
+            if !hashes.insert(hash) || archived {
+                duplicates.push(job);
+                continue;
+            }
+        }
+        copies.push(job);
+    }
+    Ok((copies, duplicates))
 }
 
 fn transfer(
-    jobs: Vec<(usize, &Volume, PathBuf, u64)>,
+    jobs: Vec<Job<'_>>,
     dest: &Destination,
     moving: bool,
     workers: usize,
     progress: &Mutex<Progress>,
+    free_bytes: impl Fn(&Path) -> Option<u64>,
 ) -> Result<()> {
-    // Use a fresh reading after the scan, before opening the catalog or starting workers.
-    let total = check_space(
-        jobs.iter().map(|job| job.3),
-        volumes::free_bytes(&dest.path),
-    )?;
-    let library = Library::open(&dest.path)?;
-    let validate = |camera: &Volume, path: &Path| -> Result<()> {
-        ensure!(
-            volume_id(path)? == camera.id,
-            "Camera disconnected or replaced"
-        );
-        dest.check()
+    let free = || {
+        free_bytes(&dest.path)
+            .context("Cannot check free space. Check the destination drive and retry.")
     };
-    let limit = workers.clamp(1, 8).min(jobs.len());
-    progress.lock().unwrap().meter = Some(Meter::new(total, Instant::now()));
-    let queue = Mutex::new(jobs.into_iter());
-    thread::scope(|scope| {
-        for _ in 0..limit {
-            scope.spawn(|| {
-                loop {
-                    let job = queue.lock().unwrap().next();
-                    let Some((_, camera, path, size)) = job else {
-                        break;
-                    };
-                    progress.lock().unwrap().active.push(path.clone());
-                    let check = || validate(camera, &path);
-                    let mut read = 0;
-                    let result = check().and_then(|()| {
-                        library.ingest_with_progress(&path, moving, check, |bytes| {
-                            read += bytes;
-                            let mut state = progress.lock().unwrap();
-                            state.meter.as_mut().unwrap().record(bytes, Instant::now());
-                        })
-                    });
-                    let mut state = progress.lock().unwrap();
-                    state.active.retain(|p| p != &path);
-                    match result {
-                        Ok(saved) if saved.duplicate => state.duplicates += 1,
-                        Ok(_) => state.imported += 1,
-                        Err(error) => {
-                            state
-                                .meter
-                                .as_mut()
-                                .unwrap()
-                                .skip_unread(size.saturating_sub(read));
-                            state.errors.push(format!("{} — {error:#}", path.display()));
-                        }
-                    }
-                }
-            });
+    let total = batch_size(jobs.iter().map(|job| job.3))?;
+    // Keep the one-pass import when every clip fits. A low-space scan can
+    // take minutes, so recheck the selected drive immediately afterwards.
+    let (copies, duplicates) = if check_space(total, free()?).is_ok() {
+        (jobs, Vec::new())
+    } else {
+        let (copies, duplicates) = split_duplicates(jobs, dest, progress)?;
+        dest.check()?;
+        let needed = batch_size(copies.iter().map(|job| job.3))?;
+        if let Err(error) = check_space(needed, free()?) {
+            progress.lock().unwrap().duplicates = duplicates.len();
+            return Err(error);
         }
-    });
+        (copies, duplicates)
+    };
+    let library = Library::open(&dest.path)?;
+    {
+        let mut state = progress.lock().unwrap();
+        state.checking_duplicates = None;
+        state.meter = Some(Meter::new(total, Instant::now()));
+    }
+    let process = |(_, camera, path, size): Job<'_>, duplicate_only| {
+        progress.lock().unwrap().active.push(path.clone());
+        let check = || validate(camera, &path, dest);
+        let mut read = 0;
+        let result = check().and_then(|()| {
+            library.ingest_with_progress(&path, moving, duplicate_only, check, |bytes| {
+                read += bytes;
+                let mut state = progress.lock().unwrap();
+                state.meter.as_mut().unwrap().record(bytes, Instant::now());
+            })
+        });
+        let mut state = progress.lock().unwrap();
+        state.active.retain(|p| p != &path);
+        match result {
+            Ok(saved) if saved.duplicate => state.duplicates += 1,
+            Ok(_) => state.imported += 1,
+            Err(error) => {
+                state
+                    .meter
+                    .as_mut()
+                    .unwrap()
+                    .skip_unread(size.saturating_sub(read));
+                state.errors.push(format!("{} — {error:#}", path.display()));
+            }
+        }
+    };
+    // A duplicate from this batch must wait for its first copy to be verified
+    // and indexed. Preflight matches never use temporary video files.
+    for (jobs, duplicate_only) in [(copies, false), (duplicates, true)] {
+        let limit = workers.clamp(1, 8).min(jobs.len());
+        let queue = Mutex::new(jobs.into_iter());
+        thread::scope(|scope| {
+            for _ in 0..limit {
+                scope.spawn(|| {
+                    loop {
+                        let job = queue.lock().unwrap().next();
+                        let Some(job) = job else { break };
+                        process(job, duplicate_only);
+                    }
+                });
+            }
+        });
+    }
     progress
         .lock()
         .unwrap()
@@ -304,7 +380,7 @@ fn parallel_progress_and_volume_guards() -> Result<()> {
         .enumerate()
         .map(|(i, p)| (i, &camera, p.clone(), p.metadata().unwrap().len()))
         .collect();
-    transfer(jobs, &dest, true, 3, &status)?;
+    transfer(jobs, &dest, true, 3, &status, volumes::free_bytes)?;
     let end = status.into_inner()?;
     assert!(end.active.is_empty());
     let stats = end.meter.unwrap().stats();
@@ -342,19 +418,18 @@ fn free_space_requires_the_selected_volume_and_folder() -> Result<()> {
 fn preflight_counts_the_whole_batch_but_excludes_the_reserve_from_progress() -> Result<()> {
     let sizes = [1_200_000_000, 800_000_000];
     let required = 2_000_000_000 + SPACE_RESERVE;
-    assert_eq!(
-        check_space(sizes.into_iter(), Some(required))?,
-        2_000_000_000
-    );
-    let warning = check_space(sizes.into_iter(), Some(required - 250_000_000))
+    let total = batch_size(sizes.into_iter())?;
+    assert_eq!(total, 2_000_000_000);
+    check_space(total, required)?;
+    let warning = check_space(total, required - 250_000_000)
         .unwrap_err()
         .to_string();
     assert!(warning.contains("2.02 GB"));
     assert!(warning.contains("1.77 GB"));
     assert!(warning.contains("250.0 MB"));
-    assert!(check_space(sizes.into_iter(), Some(required - 1)).is_err());
-    assert!(check_space(sizes.into_iter(), None).is_err());
-    assert!(check_space([u64::MAX].into_iter(), Some(u64::MAX)).is_err());
+    assert!(check_space(total, required - 1).is_err());
+    assert!(check_space(u64::MAX, u64::MAX).is_err());
+    assert!(batch_size([u64::MAX, 1].into_iter()).is_err());
     Ok(())
 }
 
@@ -374,11 +449,150 @@ fn insufficient_space_leaves_sources_and_library_untouched() -> Result<()> {
         // Simulate a large scan result without allocating any disk space.
         let jobs = vec![(0, &camera, clip.clone(), u64::MAX - SPACE_RESERVE)];
         let status = Mutex::new(Progress::default());
-        let error = transfer(jobs, &dest, moving, 3, &status).unwrap_err();
-        assert!(error.to_string().contains("Not enough space"));
+        let error = transfer(jobs, &dest, moving, 3, &status, volumes::free_bytes).unwrap_err();
+        assert!(format!("{error:#}").contains("Not enough space"));
         assert!(status.into_inner()?.meter.is_none());
         assert_eq!(fs::read(&clip)?, b"original");
         assert!(fs::read_dir(folder.path())?.next().is_none());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod low_space {
+    use super::*;
+    use std::cell::Cell;
+
+    fn card(root: &Path) -> Result<Volume> {
+        fs::create_dir(root)?;
+        Ok(Volume {
+            id: volume_id(root)?,
+            root: root.to_owned(),
+            name: "Camera".into(),
+        })
+    }
+
+    fn job<'a>(camera: &'a Volume, name: &str, data: &[u8]) -> Result<Job<'a>> {
+        let path = camera.root.join(name);
+        fs::write(&path, data)?;
+        Ok((0, camera, path, data.len() as u64))
+    }
+
+    #[test]
+    fn exact_fit_after_excluding_archive_and_cross_card_duplicates() -> Result<()> {
+        for moving in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let a = card(&temp.path().join("Camera"))?;
+            let b = card(&temp.path().join("SD"))?;
+            let folder = tempfile::tempdir()?;
+            let dest = Destination::new(folder.path().to_owned())?;
+            let prior = job(&a, "old.mp4", b"existing")?;
+            Library::open(&dest.path)?.ingest(&prior.2, false, || Ok(()))?;
+            let jobs = vec![
+                prior,
+                job(&a, "a.mp4", b"abc")?,
+                job(&b, "renamed.mp4", b"abc")?,
+                job(&b, "same-size.mp4", b"xyz")?,
+            ];
+            let state = Mutex::new(Progress::default());
+            let queries = Cell::new(0);
+            transfer(jobs, &dest, moving, 4, &state, |_| {
+                queries.set(queries.get() + 1);
+                Some(SPACE_RESERVE + 6)
+            })?;
+            assert_eq!(queries.get(), 2);
+            let end = state.into_inner()?;
+            assert!(end.errors.is_empty());
+            assert_eq!((end.imported, end.duplicates), (2, 2));
+            assert_eq!(end.meter.unwrap().stats().transferred, 17);
+            assert_eq!(scan(&dest.path)?.len(), 3);
+            for camera in [a, b] {
+                assert_eq!(scan(&camera.root)?.len(), if moving { 0 } else { 2 });
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_catalog_entries_do_not_reduce_required_space() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let camera = card(&temp.path().join("Card"))?;
+        let folder = tempfile::tempdir()?;
+        let dest = Destination::new(folder.path().to_owned())?;
+        let clip = job(&camera, "clip.mp4", b"abc")?;
+        let saved = Library::open(&dest.path)?.ingest(&clip.2, false, || Ok(()))?;
+        for missing in [false, true] {
+            if missing {
+                fs::remove_file(&saved.file)?;
+            } else {
+                fs::write(&saved.file, b"xyz")?;
+            }
+            let state = Mutex::new(Progress::default());
+            let err = transfer(vec![clip.clone()], &dest, true, 3, &state, |_| {
+                Some(SPACE_RESERVE)
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("3 B or choose"));
+            assert_eq!(state.into_inner()?.duplicates, 0);
+            assert_eq!(fs::read(&clip.2)?, b"abc");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recheck_blocks_entire_batch_if_space_drops_or_becomes_unknown() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let camera = card(&temp.path().join("Card"))?;
+        let folder = tempfile::tempdir()?;
+        let dest = Destination::new(folder.path().to_owned())?;
+        let jobs = vec![
+            job(&camera, "a.mp4", b"dup")?,
+            job(&camera, "b.mp4", b"dup")?,
+        ];
+        for remaining in [Some(SPACE_RESERVE + 2), None] {
+            let state = Mutex::new(Progress::default());
+            let first = Cell::new(true);
+            let error = transfer(jobs.clone(), &dest, true, 3, &state, |_| {
+                if first.replace(false) {
+                    Some(SPACE_RESERVE + 3)
+                } else {
+                    remaining
+                }
+            })
+            .unwrap_err();
+            let end = state.into_inner()?;
+            if remaining.is_some() {
+                assert!(error.to_string().contains("1 B or choose"));
+                assert_eq!(end.duplicates, 1);
+            } else {
+                assert!(error.to_string().contains("Cannot check free space"));
+            }
+            assert!(end.meter.is_none());
+            assert_eq!(scan(&camera.root)?.len(), 2);
+            assert!(fs::read_dir(&dest.path)?.next().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lost_duplicate_after_preflight_never_falls_back_to_writing_or_deleting() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let camera = card(&temp.path().join("Card"))?;
+        let folder = tempfile::tempdir()?;
+        let dest = Destination::new(folder.path().to_owned())?;
+        let clip = job(&camera, "clip.mp4", b"abc")?;
+        let saved = Library::open(&dest.path)?.ingest(&clip.2, false, || Ok(()))?;
+        let state = Mutex::new(Progress::default());
+        let first = Cell::new(true);
+        transfer(vec![clip.clone()], &dest, true, 3, &state, |_| {
+            if !first.replace(false) {
+                fs::remove_file(&saved.file).unwrap();
+            }
+            Some(SPACE_RESERVE)
+        })?;
+        assert_eq!(state.into_inner()?.errors.len(), 1);
+        assert_eq!(fs::read(&clip.2)?, b"abc");
+        assert!(scan(&dest.path)?.is_empty());
+        Ok(())
+    }
 }
