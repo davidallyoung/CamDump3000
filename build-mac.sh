@@ -2,9 +2,9 @@
 set -eu
 cd "$(dirname "$0")"
 cargo build --locked --release
-contents=CamDump3000.app/Contents
-mkdir -p "$contents/MacOS"
-cp Info.plist "$contents/"
-cp target/release/camdump3000 "$contents/MacOS/CamDump3000"
-codesign --force --sign - CamDump3000.app
-codesign --verify --strict CamDump3000.app
+app="builds/1.1/CamDump3000 1.1.app"
+mkdir -p "$app/Contents/MacOS"
+cp Info.plist "$app/Contents/"
+cp "${CARGO_TARGET_DIR:-target}/release/camdump3000" "$app/Contents/MacOS/CamDump3000"
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"

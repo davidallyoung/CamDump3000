@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use camdump3000::{
     Destination, Progress, default_folder, import,
+    meter::Stats,
     volumes::{Volume, mounted},
 };
 use eframe::egui::{self, Color32, RichText};
@@ -23,12 +24,12 @@ const MUTED: Color32 = Color32::from_rgb(78, 99, 108);
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([566., 468.])
+            .with_inner_size([578., 610.])
             .with_min_inner_size([506., 420.]),
         ..Default::default()
     };
     eframe::run_native(
-        "CamDump3000",
+        "CamDump3000 1.1",
         options,
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::light());
@@ -352,8 +353,11 @@ impl App {
         let state = self.progress.lock().unwrap();
         let done = state.imported + state.duplicates;
         let busy = self.job.is_some();
-        let title = if busy && state.active.is_empty() {
+        let stats = state.meter.as_ref().map(|meter| meter.stats());
+        let title = if busy && stats.is_none() {
             "Scanning camera…"
+        } else if busy && stats.as_ref().is_some_and(|s| s.remaining == 0) {
+            "Finishing verification…"
         } else if busy && self.moving {
             "Moving videos"
         } else if busy {
@@ -371,7 +375,18 @@ impl App {
         } else {
             "Ready to import"
         };
-        ui.label(RichText::new(title).size(20.).color(INK));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).size(20.).color(INK));
+            if let Some(s) = &stats {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{:.0}%", s.fraction * 100.))
+                            .size(18.)
+                            .color(TEAL),
+                    );
+                });
+            }
+        });
         ui.add_space(3.);
         ui.columns(5, |cols| {
             let counts = [
@@ -397,10 +412,13 @@ impl App {
             }
         });
         ui.add(
-            egui::ProgressBar::new(done as f32 / state.found.max(1) as f32)
+            egui::ProgressBar::new(stats.as_ref().map_or(0., |s| s.fraction))
                 .fill(Color32::from_rgb(20, 130, 116))
                 .desired_height(7.),
         );
+        if let Some(s) = &stats {
+            show_transfer_stats(ui, s, busy);
+        }
         for path in &state.active {
             ui.monospace(path.file_name().unwrap().to_string_lossy());
         }
@@ -413,6 +431,72 @@ impl App {
             ui.colored_label(Color32::from_rgb(172, 46, 30), error);
         }
     }
+}
+
+fn data_size(bytes: u64) -> String {
+    match bytes {
+        0..=999 => format!("{bytes} B"),
+        1_000..=999_999 => format!("{:.1} KB", bytes as f64 / 1e3),
+        1_000_000..=999_999_999 => format!("{:.1} MB", bytes as f64 / 1e6),
+        _ => format!("{:.2} GB", bytes as f64 / 1e9),
+    }
+}
+
+fn time_label(seconds: u64) -> String {
+    if seconds >= 3600 {
+        format!(
+            "{}h {:02}m {:02}s",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    } else if seconds >= 60 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+fn show_transfer_stats(ui: &mut egui::Ui, s: &Stats, busy: bool) {
+    let speed = format!("{:.1} MB/s", s.mb_per_sec);
+    let fields = if busy {
+        let eta = if s.remaining == 0 {
+            "Verifying…".into()
+        } else if let Some(seconds) = s.eta_seconds {
+            format!("~{}", time_label(seconds))
+        } else {
+            "Calculating…".into()
+        };
+        [
+            ("Current speed", speed),
+            ("Remaining", data_size(s.remaining)),
+            ("Time left", eta),
+        ]
+    } else {
+        let elapsed = if s.elapsed.as_secs() == 0 {
+            "<1s".into()
+        } else {
+            time_label(s.elapsed.as_secs())
+        };
+        [
+            ("Average speed", speed),
+            ("Transferred", data_size(s.transferred)),
+            ("Elapsed", elapsed),
+        ]
+    };
+    egui::Frame::new()
+        .fill(Color32::from_rgb(238, 247, 246))
+        .corner_radius(6.)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.columns(3, |cols| {
+                for (col, (label, value)) in cols.iter_mut().zip(fields) {
+                    col.spacing_mut().item_spacing.y = 4.;
+                    col.colored_label(MUTED, label);
+                    col.label(RichText::new(value).size(17.).color(TEAL));
+                }
+            });
+        });
 }
 
 impl eframe::App for Window {

@@ -2,9 +2,17 @@
 
 A Rust desktop app that imports MP4 videos from selected camera drives on macOS and Windows. Automatic moves start **off**.
 
+## Version 1.1
+
+The versioned builds are separate apps. Close any previous version after it finishes importing before opening 1.1. Both versions use the same camera selections, destination, automatic move setting and hash catalog.
+
+- The progress bar counts camera bytes across all workers. The app holds the last percent until verification finishes.
+- Current speed is the combined MB/s over the last five seconds. Remaining is the amount of camera data left to read. After three seconds the estimate uses the batch average, including verification delays. During the final checks the estimate changes to “Verifying…”.
+- The completion summary shows average speed, bytes transferred from the camera and elapsed transfer time. These include reading duplicate clips. Reading back the destination for verification adds time without increasing the byte count.
+
 ## First import
 
-1. Open **CamDump3000.app** on macOS or **CamDump3000.exe** on Windows. Connect the camera in USB storage mode or insert its SD card. Each volume must be mounted as a drive with a DCIM folder. MTP and PTP devices without a mounted drive are unsupported.
+1. Open **CamDump3000 1.1.app** on macOS or **CamDump3000 1.1.exe** on Windows. Connect the camera in USB storage mode or insert its SD card. Each volume must be mounted as a drive with a DCIM folder. MTP and PTP devices without a mounted drive are unsupported.
 2. Check the camera volumes to include. For a DJI camera with internal storage and a card, select both if you want both imported. Selection follows the volume ID, so a replacement card needs its own selection.
 3. Choose a destination folder or keep the default CamDump3000 folder under Movies on macOS or Videos on Windows. A custom destination must already exist and be mounted before the camera connects.
 4. Use **Copy now** to keep the originals, or **Move now** to remove each original after verification. Wait for the import to finish before ejecting the camera.
@@ -23,7 +31,7 @@ To launch the app when you sign in, add it to Login Items on macOS or put a shor
 
 ## Build and test
 
-Use stable Rust 1.89 or newer. On this Mac, `source .build/env` from the project directory selects the local toolchain if needed.
+Use stable Rust 1.89 or newer. For this local worktree, run `source .build/stats-env` from the main checkout, then `cd worktrees/transfer-stats` to work on the feature with the local toolchain.
 
 ```sh
 cargo test --locked
@@ -31,4 +39,4 @@ cargo run --locked --example scan
 cargo build --release --locked
 ```
 
-The scan example only lists camera names and counts by day. Tests use temporary files. On macOS, run `./build-mac.sh` to package and locally sign the app. On Windows, the release build produces `target\release\camdump3000.exe`. These local builds are for personal use and have no publisher certificate.
+The scan example only lists camera names and counts by day. Tests use temporary files. On macOS, run `./build-mac.sh` to package and locally sign the app in `builds/1.1/`. On Windows, the release build produces `target\release\camdump3000.exe`. These local builds are for personal use and have no publisher certificate.

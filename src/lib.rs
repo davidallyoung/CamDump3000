@@ -1,14 +1,17 @@
 pub mod library;
+pub mod meter;
 pub mod volumes;
 
 use anyhow::{Context, Result, ensure};
 use library::Library;
+use meter::Meter;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
     sync::Mutex,
     thread,
+    time::Instant,
 };
 use volumes::{Volume, volume_id};
 
@@ -82,6 +85,7 @@ pub fn default_folder() -> PathBuf {
 
 #[derive(Default)]
 pub struct Progress {
+    pub meter: Option<Meter>,
     pub found: usize,
     pub active: Vec<PathBuf>,
     pub imported: usize,
@@ -116,7 +120,14 @@ pub fn import(
         };
         progress.lock().unwrap().found += files.len();
         for (index, file) in files.into_iter().enumerate() {
-            jobs.push((index, camera, file));
+            match file.symlink_metadata() {
+                Ok(meta) => jobs.push((index, camera, file, meta.len())),
+                Err(e) => progress
+                    .lock()
+                    .unwrap()
+                    .errors
+                    .push(format!("{} — {e}", file.display())),
+            }
         }
     }
     if jobs.is_empty() {
@@ -141,7 +152,7 @@ pub fn import(
 }
 
 fn transfer(
-    jobs: Vec<(usize, &Volume, PathBuf)>,
+    jobs: Vec<(usize, &Volume, PathBuf, u64)>,
     dest: &Destination,
     moving: bool,
     workers: usize,
@@ -156,27 +167,52 @@ fn transfer(
         dest.check()
     };
     let limit = workers.clamp(1, 8).min(jobs.len());
+    let total = jobs.iter().map(|job| job.3).sum();
+    progress.lock().unwrap().meter = Some(Meter::new(total, Instant::now()));
     let queue = Mutex::new(jobs.into_iter());
     thread::scope(|scope| {
         for _ in 0..limit {
             scope.spawn(|| {
                 loop {
                     let job = queue.lock().unwrap().next();
-                    let Some((_, camera, path)) = job else { break };
+                    let Some((_, camera, path, size)) = job else {
+                        break;
+                    };
                     progress.lock().unwrap().active.push(path.clone());
                     let check = || validate(camera, &path);
-                    let result = check().and_then(|()| library.ingest(&path, moving, check));
+                    let mut read = 0;
+                    let result = check().and_then(|()| {
+                        library.ingest_with_progress(&path, moving, check, |bytes| {
+                            read += bytes;
+                            let mut state = progress.lock().unwrap();
+                            state.meter.as_mut().unwrap().record(bytes, Instant::now());
+                        })
+                    });
                     let mut state = progress.lock().unwrap();
                     state.active.retain(|p| p != &path);
                     match result {
                         Ok(saved) if saved.duplicate => state.duplicates += 1,
                         Ok(_) => state.imported += 1,
-                        Err(error) => state.errors.push(format!("{} — {error:#}", path.display())),
+                        Err(error) => {
+                            state
+                                .meter
+                                .as_mut()
+                                .unwrap()
+                                .skip_unread(size.saturating_sub(read));
+                            state.errors.push(format!("{} — {error:#}", path.display()));
+                        }
                     }
                 }
             });
         }
     });
+    progress
+        .lock()
+        .unwrap()
+        .meter
+        .as_mut()
+        .unwrap()
+        .finish(Instant::now());
     Ok(())
 }
 
@@ -212,11 +248,17 @@ fn parallel_progress_and_volume_guards() -> Result<()> {
     let jobs = scan(&camera.root)?
         .into_iter()
         .enumerate()
-        .map(|(i, p)| (i, &camera, p))
+        .map(|(i, p)| (i, &camera, p.clone(), p.metadata().unwrap().len()))
         .collect();
     transfer(jobs, &dest, true, 3, &status)?;
     let end = status.into_inner()?;
     assert!(end.active.is_empty());
+    let stats = end.meter.unwrap().stats();
+    // All seven non-empty files crossed the camera connection, including the
+    // duplicate. The destination verification pass must not count a second time.
+    assert_eq!(stats.transferred, 7);
+    assert_eq!(stats.remaining, 0);
+    assert_eq!(stats.fraction, 1.0);
     assert_eq!((end.imported, end.duplicates, end.errors.len()), (6, 1, 1));
     assert_eq!(scan(&camera.root)?, [camera.root.join("7.mp4")]);
     let missing = Destination {

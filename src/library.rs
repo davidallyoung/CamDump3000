@@ -47,7 +47,11 @@ pub fn day(path: &Path) -> Result<String> {
 }
 
 // Bound memory per worker and hash while reading the camera only once.
-fn stream(path: &Path, mut output: impl Write) -> Result<(String, Metadata)> {
+fn stream(
+    path: &Path,
+    mut output: impl Write,
+    mut copied: impl FnMut(u64),
+) -> Result<(String, Metadata)> {
     let mut input = File::open(path)?;
     let original = input.metadata()?;
     ensure!(
@@ -65,6 +69,7 @@ fn stream(path: &Path, mut output: impl Write) -> Result<(String, Metadata)> {
         sha.update(&buffer[..n]);
         output.write_all(&buffer[..n])?;
         bytes += n as u64;
+        copied(n as u64);
     }
     ensure!(
         bytes == original.len(),
@@ -118,7 +123,7 @@ fn matches(path: &Path, size: u64, hash: &str) -> Result<Option<Metadata>> {
     if metadata.len() != size {
         return Ok(None);
     }
-    let (actual, verified) = stream(path, io::sink())?;
+    let (actual, verified) = stream(path, io::sink(), |_| {})?;
     Ok((actual == hash).then_some(verified))
 }
 
@@ -213,7 +218,7 @@ impl Library {
 
         staged.as_file().set_modified(original.modified()?)?;
         staged.as_file().sync_all()?;
-        let (actual, staged_metadata) = stream(staged.path(), io::sink())?;
+        let (actual, staged_metadata) = stream(staged.path(), io::sink(), |_| {})?;
         ensure!(actual == hash, "Destination hash mismatch");
         let date = day(source)?;
         let dest = self.folder.join(&date);
@@ -256,6 +261,16 @@ impl Library {
         move_file: bool,
         before_removal: impl FnOnce() -> Result<()>,
     ) -> Result<Imported> {
+        self.ingest_with_progress(source, move_file, before_removal, |_| {})
+    }
+
+    pub(crate) fn ingest_with_progress(
+        &self,
+        source: &Path,
+        move_file: bool,
+        before_removal: impl FnOnce() -> Result<()>,
+        copied: impl FnMut(u64),
+    ) -> Result<Imported> {
         ensure!(
             source.symlink_metadata()?.is_file()
                 && !source
@@ -274,7 +289,7 @@ impl Library {
                 .open(source)?
         };
         let mut temp = NamedTempFile::new_in(&self.folder)?;
-        let (hash, original) = stream(source, &mut temp)?;
+        let (hash, original) = stream(source, &mut temp, copied)?;
         let (result, verified) = self.publish(temp, source, &hash, &original)?;
         if move_file {
             before_removal()?;
@@ -286,4 +301,21 @@ impl Library {
         }
         Ok(result)
     }
+}
+
+#[test]
+fn reports_partial_transfers_without_counting_verification_again() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("clip.mp4");
+    let size = 5 * 1024 * 1024;
+    File::create(&source)?.set_len(size)?;
+    let library = Library::open(&temp.path().join("out"))?;
+    for duplicate in [false, true] {
+        let mut chunks = Vec::new();
+        let result = library.ingest_with_progress(&source, false, || Ok(()), |n| chunks.push(n))?;
+        assert_eq!(result.duplicate, duplicate);
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.iter().sum::<u64>(), size);
+    }
+    Ok(())
 }
