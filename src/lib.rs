@@ -100,6 +100,39 @@ pub fn available_space(destination: Option<&Destination>) -> Option<u64> {
     None
 }
 
+pub fn data_size(bytes: u64) -> String {
+    match bytes {
+        0..=999 => format!("{bytes} B"),
+        1_000..=999_999 => format!("{:.1} KB", bytes as f64 / 1e3),
+        1_000_000..=999_999_999 => format!("{:.1} MB", bytes as f64 / 1e6),
+        _ => format!("{:.2} GB", bytes as f64 / 1e9),
+    }
+}
+
+// Hashes are established during staging. Every clip could be new, and the
+// temporary video becomes the final file, so count each clip exactly once.
+const SPACE_RESERVE: u64 = 16_000_000; // Catalog updates and filesystem overhead.
+
+fn check_space(mut sizes: impl Iterator<Item = u64>, free: Option<u64>) -> Result<u64> {
+    let free = free.context(
+        "Import stopped before copying. Could not check free space. Check the destination drive and retry.",
+    )?;
+    let required = sizes
+        .try_fold(SPACE_RESERVE, u64::checked_add)
+        .context("Import stopped. The combined video size is too large to calculate.")?;
+    ensure!(
+        free >= required,
+        "Not enough space on the destination drive. No files were transferred.\n\
+         This batch needs {} including a {} MB buffer. The drive has {} free.\n\
+         Free up about {} or choose another drive, then retry.",
+        data_size(required),
+        SPACE_RESERVE / 1_000_000,
+        data_size(free),
+        data_size(required - free)
+    );
+    Ok(required - SPACE_RESERVE)
+}
+
 #[derive(Default)]
 pub struct Progress {
     pub meter: Option<Meter>,
@@ -175,6 +208,11 @@ fn transfer(
     workers: usize,
     progress: &Mutex<Progress>,
 ) -> Result<()> {
+    // Use a fresh reading after the scan, before opening the catalog or starting workers.
+    let total = check_space(
+        jobs.iter().map(|job| job.3),
+        volumes::free_bytes(&dest.path),
+    )?;
     let library = Library::open(&dest.path)?;
     let validate = |camera: &Volume, path: &Path| -> Result<()> {
         ensure!(
@@ -184,7 +222,6 @@ fn transfer(
         dest.check()
     };
     let limit = workers.clamp(1, 8).min(jobs.len());
-    let total = jobs.iter().map(|job| job.3).sum();
     progress.lock().unwrap().meter = Some(Meter::new(total, Instant::now()));
     let queue = Mutex::new(jobs.into_iter());
     thread::scope(|scope| {
@@ -298,5 +335,50 @@ fn free_space_requires_the_selected_volume_and_folder() -> Result<()> {
     destination.path.push("missing");
     assert_eq!(available_space(Some(&destination)), None);
     assert!(!destination.path.exists());
+    Ok(())
+}
+
+#[test]
+fn preflight_counts_the_whole_batch_but_excludes_the_reserve_from_progress() -> Result<()> {
+    let sizes = [1_200_000_000, 800_000_000];
+    let required = 2_000_000_000 + SPACE_RESERVE;
+    assert_eq!(
+        check_space(sizes.into_iter(), Some(required))?,
+        2_000_000_000
+    );
+    let warning = check_space(sizes.into_iter(), Some(required - 250_000_000))
+        .unwrap_err()
+        .to_string();
+    assert!(warning.contains("2.02 GB"));
+    assert!(warning.contains("1.77 GB"));
+    assert!(warning.contains("250.0 MB"));
+    assert!(check_space(sizes.into_iter(), Some(required - 1)).is_err());
+    assert!(check_space(sizes.into_iter(), None).is_err());
+    assert!(check_space([u64::MAX].into_iter(), Some(u64::MAX)).is_err());
+    Ok(())
+}
+
+#[test]
+fn insufficient_space_leaves_sources_and_library_untouched() -> Result<()> {
+    let card = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    let dest = Destination::new(folder.path().to_owned())?;
+    let camera = Volume {
+        id: volume_id(card.path())?,
+        root: card.path().to_owned(),
+        name: "Card".into(),
+    };
+    let clip = camera.root.join("test.mp4");
+    fs::write(&clip, b"original")?;
+    for moving in [false, true] {
+        // Simulate a large scan result without allocating any disk space.
+        let jobs = vec![(0, &camera, clip.clone(), u64::MAX - SPACE_RESERVE)];
+        let status = Mutex::new(Progress::default());
+        let error = transfer(jobs, &dest, moving, 3, &status).unwrap_err();
+        assert!(error.to_string().contains("Not enough space"));
+        assert!(status.into_inner()?.meter.is_none());
+        assert_eq!(fs::read(&clip)?, b"original");
+        assert!(fs::read_dir(folder.path())?.next().is_none());
+    }
     Ok(())
 }

@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use camdump3000::{
-    Destination, Progress, available_space, default_folder, import,
+    Destination, Progress, available_space, data_size, default_folder, import,
     meter::Stats,
     usb::{Speed, link_speed},
     volumes::{Volume, mounted},
@@ -30,7 +30,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "CamDump3000 1.3",
+        "CamDump3000 1.4",
         options,
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::light());
@@ -67,7 +67,11 @@ fn main() -> eframe::Result {
                     }
                     thread::sleep(Duration::from_secs(2));
                     let now = mounted();
-                    monitor.lock().unwrap().poll(now);
+                    {
+                        let mut app = monitor.lock().unwrap();
+                        app.finish_job(&ctx);
+                        app.poll(now);
+                    }
                     ctx.request_repaint();
                 }
             });
@@ -213,7 +217,7 @@ impl App {
         }));
     }
 
-    fn finish_job(&mut self) {
+    fn finish_job(&mut self, ctx: &egui::Context) {
         if self.job.as_ref().is_some_and(|job| job.is_finished()) {
             let outcome = self
                 .job
@@ -224,12 +228,14 @@ impl App {
             self.completed = true;
             if let Err(error) = outcome {
                 self.message = format!("{error:#}");
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
             }
         }
     }
 
     fn poll(&mut self, scan: Result<Vec<Volume>>) {
-        self.finish_job();
         let now = match scan {
             Ok(now) => now,
             Err(e) => return self.scan_failed(e),
@@ -534,15 +540,6 @@ fn show_usb(ui: &mut egui::Ui, link: Option<Option<Speed>>) {
     ui.colored_label(color, label).on_hover_text(hint);
 }
 
-fn data_size(bytes: u64) -> String {
-    match bytes {
-        0..=999 => format!("{bytes} B"),
-        1_000..=999_999 => format!("{:.1} KB", bytes as f64 / 1e3),
-        1_000_000..=999_999_999 => format!("{:.1} MB", bytes as f64 / 1e6),
-        _ => format!("{:.2} GB", bytes as f64 / 1e9),
-    }
-}
-
 fn time_label(seconds: u64) -> String {
     if seconds >= 3600 {
         format!(
@@ -603,7 +600,7 @@ fn show_transfer_stats(ui: &mut egui::Ui, s: &Stats, busy: bool) {
 impl eframe::App for Window {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let mut app = self.0.lock().unwrap();
-        app.finish_job();
+        app.finish_job(ctx);
         let busy = app.job.is_some();
         if busy && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
