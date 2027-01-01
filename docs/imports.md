@@ -14,15 +14,25 @@ Connect your destination before importing. A custom folder must already exist. K
 
 ## Copies and duplicates
 
-CamDump3000 computes a SHA-256 fingerprint as it copies a clip into a temporary file. It reads the stored bytes back to verify the copy. The catalog records each fingerprint, relative path and size. When a fingerprint matches, the app checks the actual archived file. Missing or changed copies can be imported again.
+CamDump3000 computes a SHA-256 fingerprint as it reads a clip. For a new clip, it writes a temporary file and reads it back to verify the copy. The catalog records each fingerprint, relative path and size.
+
+On repeat imports, the app looks for an archived clip of the same size, preferring the same filename. It compares the files byte for byte while reading the camera. If every byte matches and the fingerprint agrees with the catalog, it skips the temporary write and a second hash. This still reads the whole clip over USB. If the comparison fails, the app checks for another match by fingerprint or saves a verified copy. Missing or changed copies can be imported again.
 
 **Copy now** leaves the original in place. **Move now…** removes each verified original, even if it was already in the library. A move can leave you with only one copy. Keep a separate backup.
+
+### Skip likely duplicates on a return visit
+
+Turn on **Skip likely duplicates and keep them on the camera** to reduce reads over USB. This setting starts off and applies to Copy, Move and automatic moves. Changing it turns off automatic moves until you enable them again.
+
+For clips with the same size and modification time as an archived file, CamDump3000 compares nine 32 KiB samples spread from the first byte to the last. It reads clips of 288 KiB or less in full. If the samples match, the app leaves the original on the card, even during Move. Expand the skipped count to see the files. Skips are separate from verified duplicates.
+
+**A change between samples can go undetected.** Before clearing a card, turn off skipping and run **Copy now** to check every byte while keeping the originals. Clips without a likely match still go through the usual full verification.
 
 ## Free space
 
 The destination reading refreshes about every two seconds. If the folder disappears or the drive changes, space may show as unavailable. Check the connection and selected folder before retrying.
 
-The app checks for room for the batch plus 16 MB for overhead. If space is tight, **Checking for duplicates** compares clips whose sizes match other clips or catalog entries. This may read some clips twice. The app checks available space again using just the new content and the reserve.
+After excluding any skipped clips, the app checks for room for the batch plus 16 MB for overhead. If space is tight, **Checking for duplicates** compares clips whose sizes match other clips or catalog entries. This may read some clips twice. The app checks available space again using just the new content and the reserve.
 
 If space is unknown or insufficient, the batch stops before transfer. The low-space warning shows how much more room you need. Free up space or choose another drive. Other apps can still use space during the import.
 
@@ -36,6 +46,7 @@ The USB rate beside a drive describes the connection in bits per second. **Speed
 - **Remaining** counts camera bytes left to read. After three seconds the time estimate uses the average since transfer began, including verification delays.
 - **Verifying…** means the camera reads have finished and the app is checking the results. Progress holds below 100% while verification is underway.
 - The final summary includes duplicate reads during transfer. Reading the destination again adds time without increasing the camera byte count.
+- Camera bytes read for sampling appear separately. If all clips are skipped, no transfer starts.
 
 ## Retry an import
 

@@ -5,8 +5,8 @@ Start with [Launch and Doctor](../SKILL.md). Use every row affected by the chang
 | Journey | Entry points | Evidence |
 | --- | --- | --- |
 | [Choose volumes and watch connections](cameras.md) | `src/main.rs`, `src/volumes.rs`, `src/usb/` | Startup and confirmation baselines, ambiguous IDs, missed scans, reconnects, queued moves, USB speed |
-| [Copy, move and retry](../../verify-import-integrity/SKILL.md) | `src/lib.rs`, `src/library.rs`, `tests/` | Source bytes, verified destination, catalog after restart and failure recovery |
-| [Check capacity and track progress](transfer.md) | `src/lib.rs`, `src/meter.rs`, `src/main.rs` | Exact fit, stale duplicates, remaining bytes, completion and errors |
+| [Copy, move and retry](../../verify-import-integrity/SKILL.md) | `src/lib.rs`, `src/library.rs`, `tests/` | Source bytes, repeat imports without staging, changed endings, verified destination, catalog after restart and failure recovery |
+| [Check capacity and track progress](transfer.md) | `src/lib.rs`, `src/meter.rs`, `src/main.rs` | Sampled skips, exact fit, stale duplicates, remaining bytes, completion and errors |
 | [Build and package](packaging.md) | Cargo files, `Info.plist`, `build-mac.sh`, CI | Native suites, version agreement and fresh outputs |
 
 Add each new journey here with preconditions, actions, observable outcomes, automation gaps and cleanup. Link to the owning guide when checks overlap.
