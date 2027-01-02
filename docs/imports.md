@@ -20,6 +20,8 @@ On repeat imports, the app looks for an archived clip of the same size, preferri
 
 **Copy now** leaves the original in place. **Move now…** removes each verified original, even if it was already in the library. A move can leave you with only one copy. Keep a separate backup.
 
+On Windows, Move keeps the verified archive open to block changes until the original has been removed. For a newly saved clip, this requires one extra read from the destination drive. If the app cannot protect or verify the archive, it keeps the original and reports an error. Close any app editing the archived clip before retrying.
+
 ### Skip likely duplicates on a return visit
 
 Turn on **Skip likely duplicates and keep them on the camera** to reduce reads over USB. This setting starts off and applies to Copy, Move and automatic moves. Changing it turns off automatic moves until you enable them again.
@@ -54,7 +56,7 @@ If you see **Needs attention**, read the file messages, check the destination an
 
 ## Automatic moves and upgrades
 
-Leave **Automatic moves** off for manual control. When enabled and confirmed, the app checks for newly connected selected drives about every two seconds while open or minimized. The first scan after launch or confirmation establishes which drives are already present. Changing the camera selection or destination turns automatic moves off.
+Leave **Automatic moves** off for manual control. When enabled and confirmed, the app checks for newly connected selected drives about every two seconds while open or minimized. The first scan started after launch or confirmation establishes which drives are already present. A card connected while you confirm stays put, even if you just turned automatic moves off and back on. Changing the camera selection or destination turns automatic moves off.
 
 For a previously connected card, the app waits for two scans showing both its drive location and ID absent before a return can trigger a move. A quick reconnect, a reader that keeps its drive letter or a temporarily unreadable camera folder can leave the app waiting. Use **Move now…** after checking the selected drives, or turn off automatic moves and use **Copy now**.
 

@@ -16,6 +16,8 @@ Use the isolated account from [Launch](../SKILL.md#launch), disposable mounted m
 Run `cargo test --locked --bin camdump3000 connection_safety` and `cargo test --locked --lib camera`. Use `cargo test --locked --lib collision_before_removal` for the last check.
 
 - Feed an unreadable mount across several snapshots, then restore the camera. Repeat with a single absent snapshot. Neither recovery may queue a move. Two consecutive absences followed by a reconnect should queue it once.
+- Start an empty scan with automatic moves enabled, then turn them off and reconfirm before the scan returns. The next fresh scan with the card present must establish the baseline and leave the queue empty. Two fresh absences and a reconnect must then queue the card once.
+- Deliver an ambiguous scan from before a consent change while a move is active. The scan must still block removals.
 - Present two roots with one ID at launch and while queued. Expect no usable camera selection, an empty queue and automation off. Resolving the conflict must not requeue the survivor.
 - Inject a collision just before removal and restore a unique ID on the next check. Compare both original clips with the archive. The batch must retain both originals, including the duplicate.
 

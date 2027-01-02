@@ -303,7 +303,7 @@ fn split_duplicates<'a>(
                 .with_context(|| format!("Could not check {}", path.display()))?;
             let archived = match catalog.get(&hash) {
                 Some(record) if !hashes.contains(&hash) => {
-                    record.verified(&dest.path, size, &hash)?.is_some()
+                    record.verified(&dest.path, size, &hash, false)?.is_some()
                 }
                 _ => false,
             };

@@ -51,10 +51,10 @@ pub fn day(path: &Path) -> Result<String> {
 // Bound memory per worker and hash while reading the camera only once.
 fn stream(
     path: &Path,
+    mut input: &File,
     mut consume: impl FnMut(&[u8]) -> Result<()>,
     mut copied: impl FnMut(u64),
 ) -> Result<(String, Metadata)> {
-    let mut input = File::open(path)?;
     let original = input.metadata()?;
     ensure!(
         original.is_file() && original.len() > 0,
@@ -140,13 +140,34 @@ fn archive_metadata(path: &Path, size: u64) -> Result<Option<Metadata>> {
     Ok((metadata.len() == size).then_some(metadata))
 }
 
+pub(crate) struct VerifiedArchive {
+    metadata: Metadata,
+    // Keep the same reader that verified the bytes alive through removal.
+    // On Windows it denies writes and replacement, even with unchanged timestamps.
+    guard: Option<File>,
+}
+
 // Never delete a source based solely on the catalog. Re-hash the actual archive.
-fn matches(path: &Path, size: u64, hash: &str) -> Result<Option<Metadata>> {
+fn matches(
+    path: &Path,
+    size: u64,
+    hash: &str,
+    for_removal: bool,
+) -> Result<Option<VerifiedArchive>> {
     if archive_metadata(path, size)?.is_none() {
         return Ok(None);
     }
-    let (actual, verified) = stream(path, |_| Ok(()), |_| {})?;
-    Ok((actual == hash).then_some(verified))
+    let file = if for_removal {
+        open_for_comparison(path)
+            .with_context(|| format!("Cannot protect {} during Move", path.display()))?
+    } else {
+        File::open(path)?
+    };
+    let (actual, metadata) = stream(path, &file, |_| Ok(()), |_| {})?;
+    Ok((actual == hash).then_some(VerifiedArchive {
+        metadata,
+        guard: for_removal.then_some(file),
+    }))
 }
 
 const INDEX: &str = ".camdump3000.json";
@@ -160,7 +181,7 @@ pub(crate) fn catalog(folder: &Path) -> Result<BTreeMap<String, Record>> {
 }
 
 pub(crate) fn source_hash(path: &Path, size: u64) -> Result<String> {
-    let (hash, metadata) = stream(path, |_| Ok(()), |_| {})?;
+    let (hash, metadata) = stream(path, &File::open(path)?, |_| Ok(()), |_| {})?;
     ensure!(metadata.len() == size, "Video size changed during scan");
     Ok(hash)
 }
@@ -188,9 +209,10 @@ impl Record {
         folder: &Path,
         bytes: u64,
         hash: &str,
-    ) -> Result<Option<(Imported, Metadata)>> {
+        for_removal: bool,
+    ) -> Result<Option<(Imported, VerifiedArchive)>> {
         let file = self.path(folder)?;
-        Ok(matches(&file, bytes, hash)?.map(|verified| {
+        Ok(matches(&file, bytes, hash, for_removal)?.map(|verified| {
             (
                 Imported {
                     file,
@@ -413,7 +435,8 @@ impl Library {
         source: &Path,
         hash: &str,
         original: &Metadata,
-    ) -> Result<(Imported, Metadata)> {
+        move_file: bool,
+    ) -> Result<(Imported, VerifiedArchive)> {
         // Only identical clips wait on each other. The catalog mutex is released
         // before any large read, including verification of a prior import.
         let gate = self
@@ -427,7 +450,7 @@ impl Library {
         let prior = self.records.lock().unwrap().get(hash).cloned();
         let bytes = original.len();
         if let Some(record) = prior
-            && let Some(saved) = record.verified(&self.folder, bytes, hash)?
+            && let Some(saved) = record.verified(&self.folder, bytes, hash, move_file)?
         {
             return Ok(saved);
         }
@@ -436,7 +459,12 @@ impl Library {
             staged.context("Duplicate could no longer be verified. Retry the import.")?;
         staged.as_file().set_modified(original.modified()?)?;
         staged.as_file().sync_all()?;
-        let (actual, staged_metadata) = stream(staged.path(), |_| Ok(()), |_| {})?;
+        let (actual, staged_metadata) = stream(
+            staged.path(),
+            &File::open(staged.path())?,
+            |_| Ok(()),
+            |_| {},
+        )?;
         ensure!(actual == hash, "Destination hash mismatch");
         let date = day(source)?;
         let dest = self.folder.join(&date);
@@ -454,11 +482,25 @@ impl Library {
             let file = dest.join(&candidate);
             unchanged(staged.path(), &staged_metadata)?;
             let (duplicate, verified) = match staged.persist_noclobber(&file) {
-                Ok(saved) => (false, saved.metadata()?),
+                Ok(saved) if cfg!(windows) && move_file => {
+                    // A writable staging handle conflicts with FILE_SHARE_READ.
+                    // Verify again under the final guard to cover the gap on reopen.
+                    drop(saved);
+                    let verified = matches(&file, bytes, hash, true)?
+                        .context("Published video changed before removal")?;
+                    (false, verified)
+                }
+                Ok(saved) => (
+                    false,
+                    VerifiedArchive {
+                        metadata: saved.metadata()?,
+                        guard: None,
+                    },
+                ),
                 Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
                     // Also recovers a completed file after an interrupted catalog write.
                     staged = e.file;
-                    if let Some(verified) = matches(&file, bytes, hash)? {
+                    if let Some(verified) = matches(&file, bytes, hash, move_file)? {
                         (true, verified)
                     } else {
                         number += 1;
@@ -499,7 +541,6 @@ impl Library {
             "Expected a regular video outside the library"
         );
         // Prevent Windows writers from replacing an open source during verification.
-        #[cfg(windows)]
         let read_guard = open_for_comparison(source)?;
         let mut candidate = self.candidate(source, metadata.len());
         // A preflight match has no space budget for staging, even if the
@@ -511,6 +552,7 @@ impl Library {
         };
         let (hash, original) = stream(
             source,
+            &read_guard,
             |bytes| {
                 if let Some(mut prior) = candidate.take() {
                     if prior.compare(bytes) {
@@ -528,34 +570,37 @@ impl Library {
             },
             copied,
         )?;
-        // Keep the compared archive open through the final removal checks.
-        let _archive_guard;
         let (result, verified) = match candidate {
             // Equality over every byte proves the source SHA-256 also covers
             // the archive. A prefix or a catalog entry alone cannot do that.
             Some(prior) if prior.hash == hash && prior.matched == prior.original.len() => {
                 unchanged_archive(&prior.path, &prior.original)?;
-                _archive_guard = prior.file;
                 (
                     Imported {
                         file: prior.path,
                         duplicate: true,
                     },
-                    prior.original,
+                    VerifiedArchive {
+                        metadata: prior.original,
+                        guard: Some(prior.file),
+                    },
                 )
             }
             other => {
                 if !duplicate_only && let Some(prior) = other {
                     temp = Some(prior.stage_prefix(&self.folder)?);
                 }
-                self.publish(temp, source, &hash, &original)?
+                self.publish(temp, source, &hash, &original, move_file)?
             }
         };
         if move_file {
+            ensure!(
+                !cfg!(windows) || verified.guard.is_some(),
+                "Cannot remove the original without a protected archive"
+            );
             before_removal()?;
-            unchanged_archive(&result.file, &verified)?;
+            unchanged_archive(&result.file, &verified.metadata)?;
             unchanged(source, &original)?;
-            #[cfg(windows)]
             drop(read_guard);
             fs::remove_file(source)?;
         }
