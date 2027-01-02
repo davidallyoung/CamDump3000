@@ -17,7 +17,7 @@ cargo test --locked --lib
 1. On disposable card A place one visible MP4, `DJI_20241231235959_0001_D.MP4`, containing exactly `abc` without a newline. Include a non-video and check hidden entries, links and packages stay out of the scan.
 2. Select only A and copy. Compare source and archived bytes, recording day `2024-12-31`, size 3 and the relative path under the SHA-256 key in `.camdump3000.json`. Reopen the library. Deselect and eject A after completion.
 3. On a different disposable card B, put a renamed copy of the same bytes. Select only B. Moving the duplicate should verify the archived bytes, count one duplicate and remove the renamed copy. In a separate run on B, use the original filename with `xyz` and add an empty MP4. The new content needs its own path. The empty clip must remain on the camera.
-4. Repeat with competing workers. Check every distinct input against the actual saved bytes and reopened catalog. Expect no overwrite or duplicate publication. A second library writer must fail to acquire the lock.
+4. Run `cargo test --locked --test import concurrent_moves` with competing workers. Twelve same-name, same-size clips should yield four distinct archives and eight duplicates without a Windows sharing error. Check every distinct input against the actual saved bytes and reopened catalog. A second library writer must fail to acquire the lock.
 5. For [space checks](../verify-camdump3000/features/transfer.md), exercise both staging and the duplicate-only path. If the preflight match disappears, retain the original and report an error.
 
 ## Repeat imports
