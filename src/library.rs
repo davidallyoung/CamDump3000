@@ -224,15 +224,31 @@ impl Record {
     }
 }
 
+// A Windows rename exposes the final name before the staging writer closes.
+// Publishers run concurrently. Only a denied reader waits for that handoff.
+#[cfg(windows)]
+static PUBLISHING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 fn open_for_comparison(path: &Path) -> io::Result<File> {
     let mut options = File::options();
     options.read(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        use windows_sys::Win32::{
+            Foundation::ERROR_SHARING_VIOLATION, Storage::FileSystem::FILE_SHARE_READ,
+        };
         options.share_mode(FILE_SHARE_READ);
+        match options.open(path) {
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+                // Retry once with identical protection. An external writer still blocks Move.
+                let _exclusive = PUBLISHING.write().unwrap();
+                options.open(path)
+            }
+            result => result,
+        }
     }
+    #[cfg(not(windows))]
     options.open(path)
 }
 
@@ -481,19 +497,26 @@ impl Library {
         loop {
             let file = dest.join(&candidate);
             unchanged(staged.path(), &staged_metadata)?;
-            let (duplicate, verified) = match staged.persist_noclobber(&file) {
-                Ok(saved) if cfg!(windows) && move_file => {
-                    // A writable staging handle conflicts with FILE_SHARE_READ.
+            let published = {
+                #[cfg(windows)]
+                let _publishing = PUBLISHING.read().unwrap();
+                // Close the writable handle before releasing the publication guard.
+                match staged.persist_noclobber(&file) {
+                    Ok(saved) => Ok(saved.metadata()?),
+                    Err(e) => Err(e),
+                }
+            };
+            let (duplicate, verified) = match published {
+                Ok(_) if cfg!(windows) && move_file => {
                     // Verify again under the final guard to cover the gap on reopen.
-                    drop(saved);
                     let verified = matches(&file, bytes, hash, true)?
                         .context("Published video changed before removal")?;
                     (false, verified)
                 }
-                Ok(saved) => (
+                Ok(metadata) => (
                     false,
                     VerifiedArchive {
-                        metadata: saved.metadata()?,
+                        metadata,
                         guard: None,
                     },
                 ),

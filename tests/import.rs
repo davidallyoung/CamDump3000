@@ -259,11 +259,14 @@ fn concurrent_moves_handle_duplicate_hashes_and_filename_collisions() -> Result<
         jobs.push((path, data));
     }
     let mut duplicates = 0;
+    let start = std::sync::Barrier::new(jobs.len());
     thread::scope(|scope| -> Result<()> {
         let library = &library;
+        let start = &start;
         let mut workers = Vec::new();
         for (source, data) in &jobs {
             workers.push(scope.spawn(move || {
+                start.wait();
                 let result = library.ingest(source, true, || Ok(()))?;
                 assert_eq!(&fs::read(&result.file)?, data);
                 Ok::<_, anyhow::Error>(result.duplicate)

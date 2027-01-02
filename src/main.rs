@@ -151,6 +151,11 @@ impl Settings {
 
 struct Window(Arc<Mutex<App>>);
 
+struct FailedBatch {
+    summary: String,
+    errors: Vec<String>,
+}
+
 #[derive(Default)]
 struct App {
     settings: Settings,
@@ -163,6 +168,8 @@ struct App {
     pending: Vec<Volume>,
     job: Option<JoinHandle<Result<()>>>,
     progress: Arc<Mutex<Progress>>,
+    batch_sources: String,
+    earlier_failures: Vec<FailedBatch>,
     moving: bool,
     completed: bool,
     message: String,
@@ -248,11 +255,38 @@ impl App {
             .collect()
     }
 
-    fn start(&mut self, cameras: Vec<Volume>, moving: bool) {
+    fn begin_batch(&mut self, cameras: &[Volume], moving: bool) {
+        // A queued import can start before the window paints the previous result.
+        if self.completed {
+            let mut last = self.progress.lock().unwrap();
+            if !last.errors.is_empty() {
+                let action = if self.moving { "Move" } else { "Copy" };
+                self.earlier_failures.push(FailedBatch {
+                    summary: format!(
+                        "{action} · {}\nNew {} · Duplicates {} · Skipped {} · Errors {}",
+                        self.batch_sources,
+                        last.imported,
+                        last.duplicates,
+                        last.skipped.len(),
+                        last.errors.len()
+                    ),
+                    errors: std::mem::take(&mut last.errors),
+                });
+            }
+        }
+        self.batch_sources = cameras
+            .iter()
+            .map(camera_label)
+            .collect::<Vec<_>>()
+            .join(", ");
         self.message.clear();
         self.moving = moving;
         self.completed = false;
         self.progress = Arc::default();
+    }
+
+    fn start(&mut self, cameras: Vec<Volume>, moving: bool) {
+        self.begin_batch(&cameras, moving);
         let progress = self.progress.clone();
         let destination = self.settings.destination.clone();
         let options = ImportOptions {
@@ -281,8 +315,14 @@ impl App {
                     "Check your camera drives before retrying."
                 )));
             }
+            let mut batch = self.progress.lock().unwrap();
             if let Err(error) = outcome {
-                self.message = format!("{error:#}");
+                batch.errors.push(format!("{error:#}"));
+            }
+            if batch.removal_blocked && batch.errors.is_empty() {
+                batch.errors.push("Camera selection became uncertain. Check the drives and originals before retrying.".into());
+            }
+            if !batch.errors.is_empty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                     egui::UserAttentionType::Informational,
                 ));
@@ -318,23 +358,65 @@ impl App {
         }
     }
 
-    fn confirm(&self, automatic: bool) -> bool {
+    fn confirmation_text(&self, automatic: bool, selected: &[Volume]) -> String {
+        let mut lines = Vec::new();
+        if automatic {
+            lines.push("Move on future connections only. Nothing moves when you confirm.".into());
+        }
+        if !selected.is_empty() {
+            lines.push(
+                if automatic {
+                    "\nConnected now"
+                } else {
+                    "Move now from"
+                }
+                .into(),
+            );
+            lines.extend(
+                selected
+                    .iter()
+                    .map(|card| format!("• {}", camera_label(card))),
+            );
+        }
+        let offline = self
+            .settings
+            .cameras
+            .iter()
+            .filter(|(id, _)| !selected.iter().any(|card| &card.id == *id))
+            .map(|(_, name)| format!("• {name}"))
+            .collect::<Vec<_>>();
+        if !offline.is_empty() {
+            lines.push(
+                if automatic {
+                    "\nOffline — included when connected"
+                } else {
+                    "\nOffline — excluded from this move"
+                }
+                .into(),
+            );
+            lines.extend(offline);
+        }
+        lines.push(format!(
+            "\nDestination\n{}",
+            self.settings.folder().display()
+        ));
+        lines.push("\nMove scans the entire drive for MP4s, including files outside DCIM.".into());
+        if self.settings.skip_likely {
+            lines.push("Likely duplicates stay on the camera without full verification.".into());
+        }
+        lines.push("Move deletes originals after verification, including duplicates.".into());
+        lines.join("\n")
+    }
+
+    fn confirm(&self, automatic: bool, selected: &[Volume]) -> bool {
         let title = if automatic {
             "Enable automatic moves on future connections?"
         } else {
             "Move videos now?"
         };
-        let detail = if self.settings.skip_likely {
-            "Likely duplicates will be skipped without full verification and left on the camera. Other originals will be deleted after verification."
-        } else {
-            "Originals, including duplicates, will be deleted after verification."
-        };
         rfd::MessageDialog::new()
             .set_title(title)
-            .set_description(format!(
-                "Move MP4 videos from the selected cameras to {}? {detail}",
-                self.settings.folder().display()
-            ))
+            .set_description(self.confirmation_text(automatic, selected))
             .set_level(rfd::MessageLevel::Warning)
             .set_buttons(rfd::MessageButtons::OkCancel)
             .show()
@@ -446,6 +528,7 @@ impl App {
         if changed {
             self.set_automatic(false);
         }
+        let selected = self.selected();
         ui.horizontal(|ui| {
             let configured = self.scan_error.is_none() && !self.settings.cameras.is_empty();
             let mut automatic = self.settings.automatic;
@@ -455,8 +538,9 @@ impl App {
                     egui::Checkbox::new(&mut automatic, "Automatic moves"),
                 )
                 .changed()
+                && (!automatic || self.confirm(true, &selected))
             {
-                self.set_automatic(automatic && self.confirm(true));
+                self.set_automatic(automatic);
                 changed = true;
             }
             ui.separator();
@@ -480,7 +564,6 @@ impl App {
                 "Automatic moves are off. Copy keeps originals on the camera.",
             );
         }
-        let selected = self.selected();
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
@@ -494,11 +577,34 @@ impl App {
             if ui
                 .add_enabled(!selected.is_empty(), egui::Button::new("Move now…"))
                 .clicked()
-                && self.confirm(false)
+                && self.confirm(false, &selected)
             {
                 self.start(selected, true);
             }
         });
+    }
+
+    fn earlier_errors(&mut self, ui: &mut egui::Ui) {
+        if self.earlier_failures.is_empty() {
+            return;
+        }
+        let title = format!(
+            "Earlier imports with errors ({})",
+            self.earlier_failures.len()
+        );
+        egui::CollapsingHeader::new(RichText::new(title).color(Color32::DARK_RED))
+            .id_salt("earlier_import_errors")
+            .show(ui, |ui| {
+                self.earlier_failures.retain(|batch| {
+                    ui.strong(&batch.summary);
+                    for error in &batch.errors {
+                        ui.colored_label(Color32::DARK_RED, error);
+                    }
+                    let dismiss = ui.button("Dismiss these errors").clicked();
+                    ui.separator();
+                    !dismiss
+                });
+            });
     }
 
     fn status(&self, ui: &mut egui::Ui) {
@@ -631,6 +737,21 @@ impl App {
     }
 }
 
+fn camera_label(camera: &Volume) -> String {
+    let root = camera.root.display().to_string();
+    // Windows discovery already includes the drive letter in the display name.
+    let drive = root.trim_end_matches('\\');
+    let name = camera
+        .name
+        .strip_suffix(&format!(" ({drive})"))
+        .unwrap_or(&camera.name);
+    if name == drive {
+        root
+    } else {
+        format!("{name} — {root}")
+    }
+}
+
 fn show_usb(ui: &mut egui::Ui, link: Option<Option<Speed>>) {
     let (label, color, hint) = match link {
         None => (
@@ -727,6 +848,7 @@ impl eframe::App for Window {
             .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(22))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    app.earlier_errors(ui);
                     app.status(ui);
                     ui.add_space(5.);
                     ui.separator();
@@ -851,6 +973,158 @@ fn free_space_updates_follow_the_current_destination() {
     assert_eq!(app.space, Space::Available(0));
     app.update_space(&None, None);
     assert_eq!(app.space, Space::Unavailable);
+}
+
+#[cfg(test)]
+mod import_feedback {
+    use super::*;
+
+    fn finish(app: &mut App, result: Result<()>) -> usize {
+        app.job = Some(thread::spawn(move || result));
+        while !app.job.as_ref().unwrap().is_finished() {
+            thread::yield_now();
+        }
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            // The monitor and the window can both observe the same completion.
+            app.finish_job(ctx);
+            app.finish_job(ctx);
+        });
+        output
+            .viewport_output
+            .values()
+            .flat_map(|v| &v.commands)
+            .filter(|c| matches!(c, egui::ViewportCommand::RequestUserAttention(_)))
+            .count()
+    }
+
+    #[test]
+    fn partial_failure_requests_attention_once_and_survives_the_next_batch() {
+        let mut app = App::default();
+        let card = Volume {
+            id: "a".into(),
+            name: "Card A".into(),
+            root: "mount-a".into(),
+        };
+        app.begin_batch(&[card], true);
+        {
+            let mut batch = app.progress.lock().unwrap();
+            batch.found = 2;
+            batch.imported = 1;
+            batch.errors.push("Card A / clip.mp4 failed".into());
+        }
+        assert_eq!(finish(&mut app, Ok(())), 1);
+        // Start the next batch before painting the first result.
+        let next = Volume {
+            id: "b".into(),
+            name: "Card B".into(),
+            root: "mount-b".into(),
+        };
+        app.begin_batch(std::slice::from_ref(&next), true);
+        assert_eq!(app.progress.lock().unwrap().imported, 0);
+        assert!(app.progress.lock().unwrap().errors.is_empty());
+        assert_eq!(app.earlier_failures.len(), 1);
+        let first = &app.earlier_failures[0];
+        assert!(first.summary.contains("Card A") && first.summary.contains("New 1"));
+        assert_eq!(first.errors, ["Card A / clip.mp4 failed"]);
+
+        assert_eq!(finish(&mut app, Err(anyhow::anyhow!("No space"))), 1);
+        app.begin_batch(&[next], false);
+        assert_eq!(finish(&mut app, Ok(())), 0);
+        assert_eq!(app.earlier_failures.len(), 2);
+        assert!(app.earlier_failures[1].summary.contains("Card B"));
+        assert_eq!(app.earlier_failures[1].errors, ["No space"]);
+    }
+
+    #[test]
+    fn blocked_removal_requests_attention_even_without_file_errors() {
+        let mut app = App {
+            moving: true,
+            ..Default::default()
+        };
+        app.progress.lock().unwrap().removal_blocked = true;
+        assert_eq!(finish(&mut app, Ok(())), 1);
+        assert!(!app.progress.lock().unwrap().errors.is_empty());
+    }
+
+    #[test]
+    fn successful_and_intentionally_skipped_clips_do_not_raise_alerts() {
+        let mut app = App::default();
+        app.progress.lock().unwrap().imported = 1;
+        assert_eq!(finish(&mut app, Ok(())), 0);
+        let mut skipped = App::default();
+        skipped
+            .progress
+            .lock()
+            .unwrap()
+            .skipped
+            .push("clip.mp4".into());
+        assert_eq!(finish(&mut skipped, Ok(())), 0);
+    }
+
+    #[test]
+    fn automatic_confirmation_includes_offline_cards_without_a_live_selection() {
+        let mut app = App::default();
+        app.settings.destination = Some(Destination {
+            path: "Archive".into(),
+            id: "library".into(),
+        });
+        app.settings
+            .cameras
+            .insert("offline".into(), "Card (E:)".into());
+        let text = app.confirmation_text(true, &app.selected());
+        assert!(text.contains("Offline — included when connected\n• Card (E:)"));
+        assert!(!text.contains("Connected now"));
+        assert!(text.contains("Nothing moves when you confirm"));
+        assert!(!app.settings.automatic && app.job.is_none());
+    }
+
+    #[test]
+    fn move_confirmation_distinguishes_connected_and_offline_selections() {
+        let mut app = App::default();
+        app.settings.destination = Some(Destination {
+            path: "Archive".into(),
+            id: "library".into(),
+        });
+        let cards: Vec<_> = ["A", "B", "C", "D"]
+            .into_iter()
+            .map(|id| Volume {
+                id: id.into(),
+                name: "Camera".into(),
+                root: format!("mount-{id}").into(),
+            })
+            .collect();
+        for card in &cards[..3] {
+            app.settings
+                .cameras
+                .insert(card.id.clone(), card.name.clone());
+        }
+        app.settings
+            .cameras
+            .insert("missing".into(), "Spare".into());
+        app.poll(snapshot(cards));
+        for skip in [false, true] {
+            app.settings.skip_likely = skip;
+            for automatic in [false, true] {
+                let text = app.confirmation_text(automatic, &app.selected());
+                for root in ["mount-A", "mount-B", "mount-C"] {
+                    assert!(
+                        text.lines()
+                            .any(|line| line.contains("Camera") && line.contains(root))
+                    );
+                }
+                assert!(!text.contains("mount-D"));
+                assert!(text.contains("Spare"));
+                assert!(text.contains("Archive") && text.contains("outside DCIM"));
+                assert!(
+                    text.contains("deletes originals after verification, including duplicates")
+                );
+                assert_eq!(text.contains("Likely duplicates"), skip);
+                assert_eq!(text.contains("excluded"), !automatic);
+                assert_eq!(text.contains("future connections"), automatic);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
