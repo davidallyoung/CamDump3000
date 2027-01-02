@@ -20,6 +20,8 @@ On repeat imports, the app looks for an archived clip of the same size, preferri
 
 **Copy now** leaves the original in place. **Move now…** removes each verified original, even if it was already in the library. A move can leave you with only one copy. Keep a separate backup.
 
+Before you confirm **Move now…**, check the connected camera names and drive locations, the destination and the duplicate setting. Selected offline cards are listed separately and excluded from this run. Move scans the whole selected drive, including folders outside `DCIM`.
+
 On Windows, Move keeps the verified archive open to block changes until the original has been removed. For a newly saved clip, this requires one extra read from the destination drive. If the app cannot protect or verify the archive, it keeps the original and reports an error. Close any app editing the archived clip before retrying.
 
 ### Skip likely duplicates on a return visit
@@ -54,9 +56,11 @@ The USB rate beside a drive describes the connection in bits per second. **Speed
 
 If you see **Needs attention**, read the file messages, check the destination and retry the affected volume. Earlier successful moves stay complete. Keep the card connected until the app finishes and inspect the archive before clearing anything.
 
+CamDump3000 asks the operating system for your attention once when an import fails, even if only one clip failed or removal was blocked. Intentionally skipped clips do not trigger an alert. If another import starts, expand **Earlier imports with errors** above the current results to see each affected batch and its files. **Dismiss these errors** clears just that batch’s messages. They also clear when you quit.
+
 ## Automatic moves and upgrades
 
-Leave **Automatic moves** off for manual control. When enabled and confirmed, the app checks for newly connected selected drives about every two seconds while open or minimized. The first scan started after launch or confirmation establishes which drives are already present. A card connected while you confirm stays put, even if you just turned automatic moves off and back on. Changing the camera selection or destination turns automatic moves off.
+Leave **Automatic moves** off for manual control. The confirmation lists all selected cameras, including offline cards that can trigger a future move. When enabled and confirmed, the app checks for newly connected selected drives about every two seconds while open or minimized. The first scan started after launch or confirmation establishes which drives are already present. A card connected while you confirm stays put, even if you just turned automatic moves off and back on. Changing the camera selection or destination turns automatic moves off.
 
 For a previously connected card, the app waits for two scans showing both its drive location and ID absent before a return can trigger a move. A quick reconnect, a reader that keeps its drive letter or a temporarily unreadable camera folder can leave the app waiting. Use **Move now…** after checking the selected drives, or turn off automatic moves and use **Copy now**.
 
