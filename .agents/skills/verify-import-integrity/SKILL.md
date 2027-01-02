@@ -28,6 +28,10 @@ Run `cargo test --locked --lib reimport_compares` and `cargo test --locked --tes
 
 ## Interrupt and retry
 
+Run `cargo test --locked --test import move_guards` for a newly published clip, an unindexed file, a same-batch duplicate and a duplicate after reopening. Attempt a same-size overwrite immediately before removal and restore the modification time. Windows must deny the write. On macOS the final check must detect the edit. Check the original survives, then reopen, retry and compare the catalog path and archived bytes. Keep Windows archive protection in place from the final byte verification through source removal.
+
+On Windows, run `cargo test --locked --test import writable_archive`. Keep a write handle open on an unchanged archive. Copy should verify the duplicate. Move must retain the original until the writer closes and a retry succeeds.
+
 Use [import tests](../../../tests/import.rs) for missing or altered archives, invalid catalog paths, conflicting names and last-second source changes. Windows can deny the competing write while Unix can accept it. Preserve the bytes actually left on the camera.
 
 Use [recovery tests](../../../tests/integrity.rs) for failed catalog publication, interrupted removal, a truncated index and linked day folders on Unix. After retry, verify one archived copy and a valid catalog before removal. A successful batch return can still contain per-file errors. Check `Progress.errors`, the counters and the filesystem.

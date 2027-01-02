@@ -67,16 +67,12 @@ fn main() -> eframe::Result {
                         ctx.request_repaint();
                     }
                     thread::sleep(Duration::from_secs(2));
-                    let watching = monitor.lock().unwrap().settings.automatic;
+                    let consent_generation = monitor.lock().unwrap().consent_generation;
                     let now = discover();
                     {
                         let mut app = monitor.lock().unwrap();
                         app.finish_job(&ctx);
-                        // A confirmation dialog can outlast this scan. Never
-                        // use a pre-consent result as the new baseline.
-                        if watching == app.settings.automatic {
-                            app.refresh(now);
-                        }
+                        app.refresh_monitor(consent_generation, now);
                     }
                     ctx.request_repaint();
                 }
@@ -158,6 +154,7 @@ struct Window(Arc<Mutex<App>>);
 #[derive(Default)]
 struct App {
     settings: Settings,
+    consent_generation: u64,
     current: Snapshot,
     previous: Option<Snapshot>,
     scan_error: Option<String>,
@@ -198,6 +195,27 @@ impl App {
         app
     }
 
+    fn set_automatic(&mut self, enabled: bool) {
+        if enabled != self.settings.automatic {
+            self.settings.automatic = enabled;
+            self.consent_generation += 1;
+            if enabled {
+                // A card connected while confirming must count as already present.
+                self.previous = None;
+            } else {
+                self.pending.clear();
+            }
+        }
+    }
+
+    fn refresh_monitor(&mut self, consent_generation: u64, scan: Result<Snapshot>) {
+        // Only a fresh snapshot may establish the baseline. Even a stale
+        // failure must disarm automation and block active removals.
+        if consent_generation == self.consent_generation || scan.is_err() {
+            self.refresh(scan);
+        }
+    }
+
     fn refresh(&mut self, scan: Result<Snapshot>) {
         let was_automatic = self.settings.automatic;
         self.poll(scan);
@@ -215,8 +233,7 @@ impl App {
         }
         self.current = Snapshot::default();
         self.previous = None;
-        self.settings.automatic = false;
-        self.pending.clear();
+        self.set_automatic(false);
         self.scan_error = Some(format!(
             "Camera scan failed. Automatic moves are off. {error}"
         ));
@@ -427,22 +444,19 @@ impl App {
             .on_hover_text("Copy and Move compare size, modification time and up to 288 KiB of samples. Skipped clips are unverified. Turn this off to check every byte.")
             .changed();
         if changed {
-            self.settings.automatic = false;
+            self.set_automatic(false);
         }
         ui.horizontal(|ui| {
             let configured = self.scan_error.is_none() && !self.settings.cameras.is_empty();
+            let mut automatic = self.settings.automatic;
             if ui
                 .add_enabled(
                     configured,
-                    egui::Checkbox::new(&mut self.settings.automatic, "Automatic moves"),
+                    egui::Checkbox::new(&mut automatic, "Automatic moves"),
                 )
                 .changed()
             {
-                self.settings.automatic = self.settings.automatic && self.confirm(true);
-                if self.settings.automatic {
-                    // A card connected while confirming must count as already present.
-                    self.previous = None;
-                }
+                self.set_automatic(automatic && self.confirm(true));
                 changed = true;
             }
             ui.separator();
@@ -451,15 +465,9 @@ impl App {
                 .add(egui::DragValue::new(&mut self.settings.workers).range(1..=8))
                 .changed();
         });
-        if changed {
-            if !self.settings.automatic {
-                self.pending.clear();
-            }
-            if let Err(error) = self.settings.save() {
-                self.settings.automatic = false;
-                self.pending.clear();
-                self.message = format!("Unable to save settings. {error}");
-            }
+        if changed && let Err(error) = self.settings.save() {
+            self.set_automatic(false);
+            self.message = format!("Unable to save settings. {error}");
         }
         if self.settings.automatic {
             ui.colored_label(
@@ -864,6 +872,39 @@ mod connection_safety {
         // Keep automatic moves in the queue. No test may launch a real import.
         app.job = Some(thread::spawn(|| Ok(())));
         app
+    }
+
+    #[test]
+    fn a_pre_consent_scan_cannot_establish_the_baseline() {
+        let mut app = watching();
+        app.poll(snapshot(vec![]));
+        app.poll(snapshot(vec![]));
+        let generation = app.consent_generation;
+        app.set_automatic(false);
+        app.set_automatic(true);
+        let fresh = app.consent_generation;
+
+        app.refresh_monitor(generation, snapshot(vec![]));
+        assert!(app.previous.is_none());
+        app.refresh_monitor(fresh, snapshot(vec![card("a")]));
+        assert!(app.pending.is_empty());
+
+        app.refresh_monitor(fresh, snapshot(vec![]));
+        app.refresh_monitor(fresh, snapshot(vec![]));
+        app.refresh_monitor(fresh, snapshot(vec![card("a")]));
+        app.refresh_monitor(fresh, snapshot(vec![card("a")]));
+        assert_eq!(app.pending, [card("a")]);
+    }
+
+    #[test]
+    fn a_stale_ambiguous_scan_still_blocks_active_removals() {
+        let mut app = watching();
+        let generation = app.consent_generation;
+        app.set_automatic(false);
+        app.moving = true;
+        app.refresh_monitor(generation, snapshot(vec![card("a"), card("b")]));
+        assert!(app.progress.lock().unwrap().removal_blocked);
+        assert!(app.scan_error.is_some());
     }
 
     #[test]

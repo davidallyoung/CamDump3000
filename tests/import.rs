@@ -117,17 +117,108 @@ fn missing_or_corrupt_copy_never_authorizes_removal() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn last_second_change_to_compared_archive_preserves_source() -> Result<()> {
+#[derive(Clone, Copy)]
+enum ArchiveCase {
+    New,
+    Recovered,
+    SameBatch,
+    Reopened,
+}
+
+fn check_archive_during_move(case: ArchiveCase) -> Result<()> {
     let f = Fixture::new()?;
-    let source = f.clip(NAME, b"original")?;
-    let saved = Library::open(&f.output)?.ingest(&source, false, || Ok(()))?;
-    let result = Library::open(&f.output)?.ingest(&source, true, || {
-        fs::write(&saved.file, b"modified")?;
+    let source = f.clip(NAME, b"abc")?;
+    let output = &f.output;
+    let archived = output.join("2024-12-31").join(NAME);
+
+    let mut library = Library::open(output)?;
+    match case {
+        ArchiveCase::New => {}
+        ArchiveCase::Recovered => {
+            fs::create_dir_all(archived.parent().unwrap())?;
+            fs::write(&archived, b"abc")?;
+        }
+        ArchiveCase::SameBatch | ArchiveCase::Reopened => {
+            library.ingest(&source, false, || Ok(()))?;
+            if matches!(case, ArchiveCase::Reopened) {
+                drop(library);
+                library = Library::open(output)?;
+            }
+        }
+    }
+
+    let mut reached_check = false;
+    let moved = library.ingest(&source, true, || {
+        assert_eq!(fs::read(&archived)?, b"abc");
+        let time = archived.metadata()?.modified()?;
+        reached_check = true;
+        // A Windows sharing violation here is a valid way to stop the edit.
+        fs::write(&archived, b"xyz")?;
+        fs::File::options()
+            .write(true)
+            .open(&archived)?
+            .set_modified(time)?;
+        assert_eq!(archived.metadata()?.modified()?, time);
         Ok(())
     });
-    assert!(result.is_err());
-    assert_eq!(fs::read(source)?, b"original");
+
+    assert!(reached_check, "the fixture must reach the removal check");
+    assert!(moved.is_err(), "Move accepted a changed archive");
+    assert_eq!(fs::read(&source)?, b"abc");
+    #[cfg(windows)]
+    let expected = b"abc"; // Windows denies the write.
+    #[cfg(unix)]
+    let expected = b"xyz"; // The final metadata check detects the write.
+    assert_eq!(fs::read(&archived)?, expected);
+
+    drop(library);
+    let retried = Library::open(output)?.ingest(&source, true, || Ok(()))?;
+    assert!(!source.exists());
+    assert_eq!(fs::read(&archived)?, expected);
+    assert_eq!(fs::read(&retried.file)?, b"abc");
+    let catalog = f.catalog()?;
+    assert_eq!(catalog[ABC_SHA256]["bytes"], 3);
+    let relative = catalog[ABC_SHA256]["relativePath"].as_str().unwrap();
+    assert_eq!(output.join(relative), retried.file);
+    Ok(())
+}
+
+#[test]
+fn move_guards_new_archive() -> Result<()> {
+    check_archive_during_move(ArchiveCase::New)
+}
+
+#[test]
+fn move_guards_recovered_unindexed_archive() -> Result<()> {
+    check_archive_during_move(ArchiveCase::Recovered)
+}
+
+#[test]
+fn move_guards_same_batch_duplicate() -> Result<()> {
+    check_archive_during_move(ArchiveCase::SameBatch)
+}
+
+#[test]
+fn move_guards_reopened_duplicate() -> Result<()> {
+    check_archive_during_move(ArchiveCase::Reopened)
+}
+
+#[cfg(windows)]
+#[test]
+fn writable_archive_allows_copy_but_blocks_move_until_retry() -> Result<()> {
+    let f = Fixture::new()?;
+    let source = f.clip(NAME, b"abc")?;
+    let saved = Library::open(&f.output)?.ingest(&source, false, || Ok(()))?;
+    let writer = fs::File::options().write(true).open(&saved.file)?;
+    let library = Library::open(&f.output)?;
+    assert!(library.ingest(&source, false, || Ok(()))?.duplicate);
+    let moved = library.ingest(&source, true, || panic!("archive still open for writing"));
+    assert!(moved.is_err());
+    assert_eq!(fs::read(&source)?, b"abc");
+    drop(writer);
+    assert!(library.ingest(&source, true, || Ok(()))?.duplicate);
+    assert!(!source.exists());
+    assert_eq!(fs::read(saved.file)?, b"abc");
     Ok(())
 }
 
@@ -219,7 +310,10 @@ fn failed_checks_preserve_camera_files() -> Result<()> {
         Ok(())
     });
     assert!(disappeared.is_err());
+    #[cfg(unix)]
     assert!(!copy.file.exists());
+    #[cfg(windows)]
+    assert_eq!(fs::read(&copy.file)?, before);
     assert_eq!(fs::read(&source)?, before);
     Ok(())
 }
