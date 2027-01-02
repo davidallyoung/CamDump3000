@@ -29,6 +29,8 @@ bash scripts/verify.sh
 
 Use the test command for quick iterations. The full runner includes tests, formatting, Clippy, release packaging on macOS and a release build on Windows. [GitHub Actions](.github/workflows/verify.yml) runs it on both hosts. Report the platform, observed results, failures and outstanding checks. Do not infer a native pass from a cross-build.
 
+For import timing, run `cargo run --locked --release --example import_perf`. Compare medians across multiple runs on the same idle host. Omit `--release` for development builds and add `--config profile.dev.package.sha2.opt-level=0` to measure unoptimized hashing. The example uses temporary files on local storage. Camera throughput needs a separate hardware check.
+
 Use synthetic data. The optional `links` and `scan` examples inspect real mounted volumes. Run them only in the isolated setup in [camera checks](.agents/skills/verify-camdump3000/features/cameras.md). Keep recordings, settings, library catalogs, identifiers, personal paths, screenshots and build outputs out of Git.
 
 When a journey changes, update its test, guide and feature map together. For a regression, reproduce the failure, make the smallest fix, rerun the reproducer and repeat the affected suite. For releases, check the Cargo version, window title, plist, package name and build instructions together.
